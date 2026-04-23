@@ -1,0 +1,7 @@
+a2a-sdk==1.0.1
+protobuf==5.29.6
+httpx==0.28.1
+uvicorn==0.44.0
+starlette
+gradio==6.13.0
+python-dotenv
