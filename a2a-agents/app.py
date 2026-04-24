@@ -4,11 +4,15 @@ import sys
 import json
 import re
 import time
+import threading
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "agents"))
 import proto_compat
+from agents.claude_agent.agent_executor import ClaudeAgent
+from agents.glm_agent.agent_executor import GLMAgent
 
-from flask import Flask, render_template, request, jsonify, Response
+from flask import Flask, request, jsonify, Response
 from dotenv import load_dotenv
 
 from utils import AgentCaller, AgentPool, HistoryManager
@@ -24,22 +28,40 @@ MAX_MESSAGE_LENGTH = 10000
 MAX_TASK_LENGTH = 5000
 VALID_AGENTS = ("claude", "glm")
 
-agent_pool = AgentPool()
-agent_pool.register(
-    "claude",
-    f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}",
-    timeout=300.0,
-    max_retries=3,
+claude_agent = ClaudeAgent(
+    api_key=os.getenv("CLAUDE_API_KEY", ""),
+    base_url=os.getenv("CLAUDE_BASE_URL", "https://cc-vibe.com"),
+    model=os.getenv("CLAUDE_MODEL", "claude-opus-4-6"),
 )
-agent_pool.register(
-    "glm",
-    f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}",
-    timeout=300.0,
-    max_retries=3,
+glm_agent = GLMAgent(
+    api_key=os.getenv("GLM_API_KEY", ""),
+    base_url=os.getenv("GLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
+    model=os.getenv("GLM_MODEL", "glm-5.1"),
 )
 
 history_manager = HistoryManager(storage_dir="history")
 start_time = time.time()
+
+_loop = None
+_loop_thread = None
+
+
+def _get_loop():
+    global _loop, _loop_thread
+    if _loop is None or _loop.is_closed():
+        _loop = asyncio.new_event_loop()
+        _loop_thread = threading.Thread(target=_loop.run_forever, daemon=True)
+        _loop_thread.start()
+    return _loop
+
+
+def _run_async(coro):
+    loop = _get_loop()
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result(timeout=300)
+
+
+abort_events = {}
 
 _VERB = r"(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成|回答|解释|翻译|总结|对比|评估|规划|设计|优化|测试|检查|审阅|给出|列出|推荐|描述|说明)"
 
@@ -78,7 +100,7 @@ def detect_intent(message, from_agent):
                     f"请从这句话中提取出需要 {target_name} 执行的具体任务内容。\n"
                     f"只返回任务内容本身，不要添加任何解释或前缀。"
                 )
-                task = _call(from_agent, extract_prompt)
+                task = _call_direct(from_agent, extract_prompt)
                 if task.startswith("[Error]"):
                     task = message
                 return {"type": "delegate", "from": from_agent, "target": target, "task": task, "original": message}
@@ -86,16 +108,23 @@ def detect_intent(message, from_agent):
     return {"type": "chat", "target": from_agent, "task": message}
 
 
-async def _call_async(name, msg):
-    caller = agent_pool.get(name)
-    if not caller:
-        return f"[Error] Agent '{name}' not found."
-    r = await caller.call(msg, streaming=False)
-    return r.content if r.success else f"[Error] {r.error}"
+def _get_agent(name):
+    return claude_agent if name == "claude" else glm_agent
 
 
-def _call(name, msg):
-    return asyncio.run(_call_async(name, msg))
+def _call_direct(name, msg, session_id="system"):
+    agent = _get_agent(name)
+    try:
+        return _run_async(agent.invoke(msg, session_id=session_id))
+    except Exception as e:
+        return f"[Error] {e}"
+
+
+def _is_aborted(req_id):
+    if not req_id:
+        return False
+    evt = abort_events.get(req_id)
+    return evt is not None and evt.is_set()
 
 
 @app.route("/")
@@ -112,14 +141,21 @@ def health():
 
 @app.route("/api/status")
 def agent_status():
-    claude_url = f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}"
-    glm_url = f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}"
-    return jsonify({
-        "agents": {
-            "claude": {"url": claude_url},
-            "glm": {"url": glm_url},
-        }
-    })
+    return jsonify({"agents": {"claude": {"model": claude_agent.model}, "glm": {"model": glm_agent.model}}})
+
+
+@app.route("/api/session")
+def new_session():
+    sid = str(uuid.uuid4())[:8]
+    return jsonify({"session_id": sid})
+
+
+@app.route("/api/abort/<req_id>", methods=["POST"])
+def abort_request(req_id):
+    evt = abort_events.get(req_id)
+    if evt:
+        evt.set()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/chat", methods=["POST"])
@@ -129,6 +165,8 @@ def chat():
         return jsonify({"error": "invalid request"}), 400
     agent = data.get("agent", "claude")
     message = data.get("message", "")
+    session_id = data.get("session_id", "default")
+    req_id = data.get("req_id", "")
 
     if agent not in VALID_AGENTS:
         return jsonify({"error": f"invalid agent: {agent}"}), 400
@@ -149,14 +187,60 @@ def chat():
         })
 
     if intent["type"] == "collab":
-        return jsonify({
-            "intent": "collab",
-            "task": intent["task"],
-        })
+        return jsonify({"intent": "collab", "task": intent["task"]})
 
-    resp = _call(agent, message)
-    is_error = resp.startswith("[Error]")
-    return jsonify({"intent": "chat", "response": resp, "error": is_error})
+    if req_id:
+        abort_events[req_id] = threading.Event()
+
+    def generate():
+        a = _get_agent(agent)
+        q = []
+        done_flag = threading.Event()
+
+        def on_chunk(text):
+            q.append(text)
+            done_flag.clear()
+
+        def run_invoke():
+            try:
+                result = _run_async(a.invoke(message, session_id=session_id, on_chunk=on_chunk))
+                if isinstance(result, str) and not q:
+                    q.append(result)
+            except Exception as e:
+                q.append(None)
+                q.append(str(e))
+            finally:
+                done_flag.set()
+
+        t = threading.Thread(target=run_invoke, daemon=True)
+        t.start()
+
+        while not done_flag.is_set() or q:
+            if _is_aborted(req_id):
+                abort_events.pop(req_id, None)
+                yield json.dumps({"type": "aborted"}, ensure_ascii=False) + "\n"
+                return
+
+            if q:
+                item = q.pop(0)
+                if item is None:
+                    yield json.dumps({"type": "error", "data": q.pop(0) if q else "unknown"}, ensure_ascii=False) + "\n"
+                    return
+                yield json.dumps({"type": "chunk", "data": item}, ensure_ascii=False) + "\n"
+            else:
+                time.sleep(0.02)
+
+        if q:
+            item = q.pop(0)
+            if item is None:
+                yield json.dumps({"type": "error", "data": q.pop(0) if q else "unknown"}, ensure_ascii=False) + "\n"
+                return
+            yield json.dumps({"type": "chunk", "data": item}, ensure_ascii=False) + "\n"
+
+        yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+        abort_events.pop(req_id, None)
+
+    return Response(generate(), mimetype="text/event-stream")
 
 
 @app.route("/api/delegate", methods=["POST"])
@@ -168,6 +252,8 @@ def delegate():
     target_agent = data.get("target", "glm")
     task = data.get("task", "")
     original = data.get("original", task)
+    session_id = data.get("session_id", "default")
+    req_id = data.get("req_id", "")
 
     if from_agent not in VALID_AGENTS or target_agent not in VALID_AGENTS:
         return jsonify({"error": "invalid agent"}), 400
@@ -175,6 +261,9 @@ def delegate():
         return jsonify({"error": "empty task"}), 400
     if len(task) > MAX_TASK_LENGTH:
         return jsonify({"error": f"task too long (max {MAX_TASK_LENGTH} chars)"}), 400
+
+    if req_id:
+        abort_events[req_id] = threading.Event()
 
     def generate():
         target_name = "GLM-5.1" if target_agent == "glm" else "Claude"
@@ -185,29 +274,47 @@ def delegate():
             f"请你作为项目经理分析任务，然后用 【委派任务】 开头，写出给 {target_name} Agent 的明确指令。\n"
             f"先用1-2句话说明理解，再写委派指令。不要自己执行任务。"
         )
+
+        if _is_aborted(req_id):
+            yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
+            abort_events.pop(req_id, None)
+            return
+
         yield json.dumps({"step": "analyze", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        c_resp = _call(from_agent, prompt)
+        c_resp = _call_direct(from_agent, prompt, session_id)
         if c_resp.startswith("[Error]"):
             yield json.dumps({"step": "analyze", "agent": from_agent, "status": "error", "data": c_resp}, ensure_ascii=False) + "\n"
             return
         yield json.dumps({"step": "analyze", "agent": from_agent, "status": "done", "data": c_resp}, ensure_ascii=False) + "\n"
 
+        if _is_aborted(req_id):
+            yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
+            abort_events.pop(req_id, None)
+            return
+
         m = re.search(r'【委派任务】(.+)', c_resp, re.DOTALL)
         delegated_task = m.group(1).strip() if m else c_resp
 
         yield json.dumps({"step": "execute", "agent": target_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        g_resp = _call(target_agent, f"{from_name} Agent 委派给你以下任务，请认真执行：\n\n{delegated_task}\n\n请给出详细完整的回答。")
+        g_resp = _call_direct(target_agent, f"{from_name} Agent 委派给你以下任务，请认真执行：\n\n{delegated_task}\n\n请给出详细完整的回答。", session_id)
         if g_resp.startswith("[Error]"):
             yield json.dumps({"step": "execute", "agent": target_agent, "status": "error", "data": g_resp}, ensure_ascii=False) + "\n"
             return
         yield json.dumps({"step": "execute", "agent": target_agent, "status": "done", "data": g_resp}, ensure_ascii=False) + "\n"
 
+        if _is_aborted(req_id):
+            yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
+            abort_events.pop(req_id, None)
+            return
+
         yield json.dumps({"step": "summary", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        summary = _call(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。")
+        summary = _call_direct(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。", session_id)
         if summary.startswith("[Error]"):
             yield json.dumps({"step": "summary", "agent": from_agent, "status": "error", "data": summary}, ensure_ascii=False) + "\n"
             return
         yield json.dumps({"step": "summary", "agent": from_agent, "status": "done", "data": summary}, ensure_ascii=False) + "\n"
+
+        abort_events.pop(req_id, None)
 
     return Response(generate(), mimetype="text/event-stream")
 
@@ -218,33 +325,72 @@ def collab():
     if not data:
         return jsonify({"error": "invalid request"}), 400
     topic = data.get("topic", "")
+    session_id = data.get("session_id", "default")
+    req_id = data.get("req_id", "")
+    max_rounds = min(data.get("max_rounds", 3), 6)
 
     if not topic.strip():
         return jsonify({"error": "empty topic"}), 400
     if len(topic) > MAX_MESSAGE_LENGTH:
         return jsonify({"error": f"topic too long (max {MAX_MESSAGE_LENGTH} chars)"}), 400
 
+    if req_id:
+        abort_events[req_id] = threading.Event()
+
     def generate():
-        yield json.dumps({"step": "round1", "agent": "claude", "status": "running"}, ensure_ascii=False) + "\n"
-        c1 = _call("claude", f"请用3-4句话分析以下话题：{topic}")
-        if c1.startswith("[Error]"):
-            yield json.dumps({"step": "round1", "agent": "claude", "status": "error", "data": c1}, ensure_ascii=False) + "\n"
-            return
-        yield json.dumps({"step": "round1", "agent": "claude", "status": "done", "data": c1}, ensure_ascii=False) + "\n"
+        round_num = 0
+        last_claude = ""
+        last_glm = ""
 
-        yield json.dumps({"step": "round2", "agent": "glm", "status": "running"}, ensure_ascii=False) + "\n"
-        g1 = _call("glm", f"Claude 对「{topic}」的分析：\n{c1}\n\n请你从不同角度补充观点，特别是中国/亚洲的视角。")
-        if g1.startswith("[Error]"):
-            yield json.dumps({"step": "round2", "agent": "glm", "status": "error", "data": g1}, ensure_ascii=False) + "\n"
-            return
-        yield json.dumps({"step": "round2", "agent": "glm", "status": "done", "data": g1}, ensure_ascii=False) + "\n"
+        while round_num < max_rounds:
+            if _is_aborted(req_id):
+                yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
+                abort_events.pop(req_id, None)
+                return
 
-        yield json.dumps({"step": "round3", "agent": "claude", "status": "running"}, ensure_ascii=False) + "\n"
-        c2 = _call("claude", f"关于「{topic}」：\nClaude：{c1}\nGLM-5.1：{g1}\n\n请综合双方观点做简洁总结，包含挑战和机遇。")
-        if c2.startswith("[Error]"):
-            yield json.dumps({"step": "round3", "agent": "claude", "status": "error", "data": c2}, ensure_ascii=False) + "\n"
-            return
-        yield json.dumps({"step": "round3", "agent": "claude", "status": "done", "data": c2}, ensure_ascii=False) + "\n"
+            is_claude_turn = (round_num % 2 == 0)
+            current_agent = "claude" if is_claude_turn else "glm"
+            agent_name = "Claude" if is_claude_turn else "GLM-5.1"
+
+            if round_num == 0:
+                prompt = f"请用3-4句话分析以下话题：{topic}"
+            else:
+                prev_name = "GLM-5.1" if is_claude_turn else "Claude"
+                prev_text = last_glm if is_claude_turn else last_claude
+                prompt = (
+                    f"关于「{topic}」的讨论：\n"
+                    f"{prev_name}说：{prev_text}\n\n"
+                    f"请基于以上观点继续讨论，补充新角度或做总结。"
+                    f"如果你认为讨论已经足够充分，请在回复末尾加上 [DISCUSSION_END]"
+                )
+
+            yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "running", "round": round_num + 1}, ensure_ascii=False) + "\n"
+
+            resp = _call_direct(current_agent, prompt, session_id)
+
+            if resp.startswith("[Error]"):
+                yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "error", "data": resp}, ensure_ascii=False) + "\n"
+                return
+
+            if is_claude_turn:
+                last_claude = resp
+            else:
+                last_glm = resp
+
+            should_end = "[DISCUSSION_END]" in resp
+            clean_resp = resp.replace("[DISCUSSION_END]", "").strip()
+
+            yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "done", "data": clean_resp}, ensure_ascii=False) + "\n"
+
+            if should_end:
+                yield json.dumps({"step": "completed", "reason": "agents agree discussion is sufficient"}, ensure_ascii=False) + "\n"
+                abort_events.pop(req_id, None)
+                return
+
+            round_num += 1
+
+        yield json.dumps({"step": "completed", "reason": f"reached max rounds ({max_rounds})"}, ensure_ascii=False) + "\n"
+        abort_events.pop(req_id, None)
 
     return Response(generate(), mimetype="text/event-stream")
 
@@ -261,4 +407,5 @@ if __name__ == "__main__":
     print("  A2A Multi-Agent System (Flask)")
     print(f"  http://127.0.0.1:{web_port}")
     print("=" * 50)
+    _get_loop()
     app.run(host="0.0.0.0", port=web_port, debug=False)
