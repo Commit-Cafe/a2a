@@ -4,10 +4,94 @@ import json
 import operator
 import math
 import random
+import re
 from datetime import datetime, timedelta
 
 import httpx
 
+
+# ──────────────────────────────────────────────
+#  Todo Store (P1: 任务规划)
+# ──────────────────────────────────────────────
+
+_todo_store = {}
+
+def _get_todos(session_id: str) -> list:
+    if session_id not in _todo_store:
+        _todo_store[session_id] = []
+    return _todo_store[session_id]
+
+
+async def todo_write(todos: str) -> str:
+    if not todos:
+        return "No todos provided."
+    try:
+        parsed = json.loads(todos) if isinstance(todos, str) else todos
+    except json.JSONDecodeError:
+        lines = [l.strip() for l in todos.split("\n") if l.strip()]
+        parsed = [{"id": str(i+1), "content": l, "status": "pending", "priority": "medium"} for i, l in enumerate(lines)]
+
+    if not isinstance(parsed, list):
+        return "Invalid format: expected a list."
+
+    _todo_store["default"] = parsed
+    summary_lines = []
+    for t in parsed:
+        status_icon = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}.get(t.get("status", "pending"), "⬜")
+        summary_lines.append(f"{status_icon} [{t.get('id', '?')}] {t.get('content', '')} ({t.get('status', 'pending')})")
+    return "Todo list updated:\n" + "\n".join(summary_lines)
+
+
+async def todo_read(session_id: str = "default") -> str:
+    todos = _get_todos(session_id)
+    if not todos:
+        return "Todo list is empty."
+    lines = []
+    for t in todos:
+        status_icon = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}.get(t.get("status", "pending"), "⬜")
+        lines.append(f"{status_icon} [{t.get('id', '?')}] {t.get('content', '')} ({t.get('status', 'pending')})")
+    return "Current todo list:\n" + "\n".join(lines)
+
+
+# ──────────────────────────────────────────────
+#  P2: web_fetch - 网页抓取
+# ──────────────────────────────────────────────
+
+async def web_fetch(url: str) -> str:
+    if not url or len(url) > 500:
+        return "URL无效"
+    if not re.match(r'^https?://', url):
+        return "URL必须以 http:// 或 https:// 开头"
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            r = await client.get(url, headers={"User-Agent": "A2A-Agent/1.0"})
+            if r.status_code != 200:
+                return f"请求失败: HTTP {r.status_code}"
+
+            content_type = r.headers.get("content-type", "")
+            text = r.text
+
+            if len(text) > 15000:
+                text = text[:15000] + "\n\n... [内容已截断]"
+
+            if "html" in content_type:
+                text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL | re.IGNORECASE)
+                text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL | re.IGNORECASE)
+                text = re.sub(r'<[^>]+>', ' ', text)
+                text = re.sub(r'\s+', ' ', text).strip()
+
+            return text[:12000]
+    except httpx.TimeoutException:
+        return f"请求超时: {url}"
+    except httpx.RequestError as e:
+        return f"网络错误: {type(e).__name__}"
+    except Exception as e:
+        return f"抓取失败: {type(e).__name__}"
+
+
+# ──────────────────────────────────────────────
+#  原有工具: get_weather
+# ──────────────────────────────────────────────
 
 async def get_weather(city: str) -> str:
     if not city or len(city) > 100:
@@ -81,6 +165,10 @@ async def get_weather(city: str) -> str:
         return f"天气查询失败: {type(e).__name__}"
 
 
+# ──────────────────────────────────────────────
+#  原有工具: get_github_trending
+# ──────────────────────────────────────────────
+
 async def get_github_trending(since: str = "daily", language: str = "") -> str:
     if since not in ("daily", "weekly", "monthly"):
         since = "daily"
@@ -131,6 +219,10 @@ def _since_date(since: str) -> str:
     return d.strftime("%Y-%m-%d")
 
 
+# ──────────────────────────────────────────────
+#  原有工具: web_search
+# ──────────────────────────────────────────────
+
 async def web_search(query: str) -> str:
     if not query or len(query) > 200:
         return "搜索关键词无效"
@@ -175,6 +267,10 @@ async def web_search(query: str) -> str:
     except Exception as e:
         return f"搜索失败: {type(e).__name__}"
 
+
+# ──────────────────────────────────────────────
+#  原有工具: execute_code
+# ──────────────────────────────────────────────
 
 _SAFE_BUILTINS = {
     "abs": abs, "min": min, "max": max, "sum": sum, "len": len,
@@ -230,16 +326,15 @@ async def execute_code(code: str) -> str:
         output_lines = []
 
         def _safe_print(*args, **kwargs):
-            if len(output_lines) < 100:  # 限制输出行数
+            if len(output_lines) < 100:
                 output_lines.append(" ".join(str(a) for a in args))
 
         global_vars["__builtins__"]["print"] = _safe_print
 
-        # 使用 asyncio.wait_for 添加超时限制
         loop = asyncio.get_event_loop()
         await asyncio.wait_for(
             loop.run_in_executor(None, exec, code, global_vars, local_vars),
-            timeout=5.0  # 5秒超时
+            timeout=5.0
         )
 
         parts = []
@@ -257,14 +352,18 @@ async def execute_code(code: str) -> str:
         return f"执行错误: {type(e).__name__}: {e}"
 
 
+# ──────────────────────────────────────────────
+#  工具注册表
+# ──────────────────────────────────────────────
+
 TOOL_DEFINITIONS = [
     {
         "name": "get_weather",
-        "description": "查询指定城市的实时天气信息，包括温度、湿度、风速等",
+        "description": "查询指定城市的实时天气信息，包括温度、湿度、风速、能见度等详细数据",
         "parameters": {
             "type": "object",
             "properties": {
-                "city": {"type": "string", "description": "城市名称，如'北京'、'Shanghai'、'Tokyo'"}
+                "city": {"type": "string", "description": "城市名称，如'北京'、'深圳'、'Shanghai'、'Tokyo'"}
             },
             "required": ["city"]
         }
@@ -283,13 +382,24 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "web_search",
-        "description": "搜索互联网获取实时信息、新闻、知识等",
+        "description": "搜索互联网获取实时信息、新闻、知识等。使用DuckDuckGo搜索引擎。",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "搜索关键词"}
             },
             "required": ["query"]
+        }
+    },
+    {
+        "name": "web_fetch",
+        "description": "抓取指定URL的网页内容，将HTML转为纯文本返回。适用于获取特定网页的详细信息。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "要抓取的网页URL，必须以http://或https://开头"}
+            },
+            "required": ["url"]
         }
     },
     {
@@ -303,13 +413,39 @@ TOOL_DEFINITIONS = [
             "required": ["code"]
         }
     },
+    {
+        "name": "todo_write",
+        "description": "创建或更新任务规划列表。对于多步骤复杂任务，必须先规划再执行。todos参数为JSON数组，每项包含id/content/status/priority字段。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "string",
+                    "description": "JSON格式的任务列表，如: [{\"id\":\"1\",\"content\":\"查询天气\",\"status\":\"pending\",\"priority\":\"high\"}]"
+                }
+            },
+            "required": ["todos"]
+        }
+    },
+    {
+        "name": "todo_read",
+        "description": "读取当前的任务规划列表，查看各任务的状态和进度",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        }
+    },
 ]
 
 TOOL_MAP = {
     "get_weather": get_weather,
     "get_github_trending": get_github_trending,
     "web_search": web_search,
+    "web_fetch": web_fetch,
     "execute_code": execute_code,
+    "todo_write": todo_write,
+    "todo_read": todo_read,
 }
 
 
@@ -318,4 +454,35 @@ def get_claude_tools():
 
 
 def get_openai_tools():
-    return [{"type": "function", "function": t} for t in TOOL_DEFINITIONS]
+    tools = []
+    for t in TOOL_DEFINITIONS:
+        tool = {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"]
+            }
+        }
+        tools.append(tool)
+    return tools
+
+
+# ──────────────────────────────────────────────
+#  P0: 动态 Reminder 生成器
+# ──────────────────────────────────────────────
+
+def build_reminder(user_message: str, round_num: int) -> str:
+    parts = [
+        "[System Reminder] Remember your core task:",
+        f"- Original user request: {user_message[:200]}",
+        f"- This is tool call round {round_num}/5.",
+        "- After receiving tool results, format them nicely and respond to the user.",
+        "- If the tool result is sufficient, provide your final answer. Do NOT call more tools unnecessarily.",
+    ]
+    todos = _todo_store.get("default", [])
+    if todos:
+        active = [t for t in todos if t.get("status") in ("pending", "in_progress")]
+        if active:
+            parts.append(f"- Active todos: {len(active)} remaining. Current focus: {active[0].get('content', '')}")
+    return "\n".join(parts)

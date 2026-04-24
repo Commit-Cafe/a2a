@@ -237,15 +237,16 @@ def chat():
         a = _get_agent(agent)
         q = []
         done_flag = threading.Event()
+        streamed = [False]
 
         def on_chunk(text):
+            streamed[0] = True
             q.append(text)
-            done_flag.clear()
 
         def run_invoke():
             try:
                 result = _run_async(a.invoke(message, session_id=session_id, on_chunk=on_chunk))
-                if isinstance(result, str) and not q:
+                if isinstance(result, str) and not streamed[0]:
                     q.append(result)
             except Exception as e:
                 q.append(None)
@@ -270,13 +271,6 @@ def chat():
                 yield json.dumps({"type": "chunk", "data": item}, ensure_ascii=False) + "\n"
             else:
                 time.sleep(0.02)
-
-        if q:
-            item = q.pop(0)
-            if item is None:
-                yield json.dumps({"type": "error", "data": q.pop(0) if q else "unknown"}, ensure_ascii=False) + "\n"
-                return
-            yield json.dumps({"type": "chunk", "data": item}, ensure_ascii=False) + "\n"
 
         yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
         abort_events.pop(req_id, None)
