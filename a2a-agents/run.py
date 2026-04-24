@@ -73,6 +73,7 @@ def main():
 
     claude_port = os.getenv("CLAUDE_AGENT_PORT", "10000")
     glm_port = os.getenv("GLM_AGENT_PORT", "10001")
+    web_port = os.getenv("WEB_UI_PORT", "7860")
 
     start_agent("Claude Agent", CLAUDE_DIR, claude_port)
     start_agent("GLM-5.1 Agent", GLM_DIR, glm_port)
@@ -91,16 +92,22 @@ def main():
     print(f"  GLM Agent:    http://127.0.0.1:{glm_port}")
 
     if mode == "web":
-        print(f"\n[START] Launching Enhanced Web UI...")
-        print(f"  Open: http://127.0.0.1:7860")
+        print(f"\n[START] Launching Web UI...")
+        print(f"  Open: http://127.0.0.1:{web_port}")
         print(f"\n  Press Ctrl+C to stop all services.\n")
         try:
             subprocess.run(
-                [sys.executable, os.path.join(ROOT, "web_ui_enhanced.py")],
+                [sys.executable, os.path.join(ROOT, "app.py")],
                 cwd=ROOT,
             )
         except KeyboardInterrupt:
             pass
+        except FileNotFoundError:
+            print(f"[ERROR] app.py not found at {os.path.join(ROOT, 'app.py')}")
+        except Exception as e:
+            print(f"[ERROR] Web UI error: {e}")
+        finally:
+            cleanup()
     elif mode == "chat":
         agent = sys.argv[2] if len(sys.argv) > 2 else "claude"
         print(f"\n[START] Opening chat with {agent}...")
@@ -111,6 +118,12 @@ def main():
             )
         except KeyboardInterrupt:
             pass
+        except FileNotFoundError:
+            print(f"[ERROR] chat.py not found")
+        except Exception as e:
+            print(f"[ERROR] Chat error: {e}")
+        finally:
+            cleanup()
     else:
         print(f"\n  Agents running. Press Ctrl+C to stop.")
         try:
@@ -118,8 +131,8 @@ def main():
                 time.sleep(1)
         except KeyboardInterrupt:
             pass
-
-    cleanup()
+        finally:
+            cleanup()
 
 
 if __name__ == "__main__":
