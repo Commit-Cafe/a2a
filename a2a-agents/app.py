@@ -41,21 +41,23 @@ agent_pool.register(
 history_manager = HistoryManager(storage_dir="history")
 start_time = time.time()
 
+_VERB = r"(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成|回答|解释|翻译|总结|对比|评估|规划|设计|优化|测试|检查|审阅|给出|列出|推荐|描述|说明)"
+
 DELEGATE_PATTERNS = {
     "claude": [
-        re.compile(r"让\s*(?:glm|GLM|GLM-?5\.?1?)\s*(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成)", re.IGNORECASE),
+        re.compile(rf"让\s*(?:glm|GLM|GLM-?5\.?1?)\s*{_VERB}", re.IGNORECASE),
         re.compile(r"(?:委派|派遣|分配|转交|交给|委托)\s*(?:给?\s*(?:glm|GLM|GLM-?5\.?1?))", re.IGNORECASE),
-        re.compile(r"(?:请|叫|让)\s*(?:glm|GLM)\s", re.IGNORECASE),
+        re.compile(r"(?:请|叫|让)\s*(?:glm|GLM|GLM-?5\.?1?)\s", re.IGNORECASE),
     ],
     "glm": [
-        re.compile(r"让\s*(?:claude|Claude)\s*(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成)", re.IGNORECASE),
+        re.compile(rf"让\s*(?:claude|Claude)\s*{_VERB}", re.IGNORECASE),
         re.compile(r"(?:委派|派遣|分配|转交|交给|委托)\s*(?:给?\s*(?:claude|Claude))", re.IGNORECASE),
         re.compile(r"(?:请|叫|让)\s*(?:claude|Claude)\s", re.IGNORECASE),
     ],
 }
 
 COLLAB_PATTERNS = [
-    re.compile(r"(?:共同|一起|合作|协作|讨论|商量|探讨|研究)(?:讨论|分析|研究|看看|聊聊|说一下|谈谈)", re.IGNORECASE),
+    re.compile(r"(?:共同|一起|合作|协作|讨论|商量|探讨|研究)(?:讨论|分析|研究|看看|聊聊|说一下|谈谈|分析一下|讨论一下)", re.IGNORECASE),
     re.compile(r"(?:我们|大家).*(?:讨论|分析|研究|看看|聊聊)", re.IGNORECASE),
     re.compile(r"(?:两个|双方|一起).*(?:讨论|分析|看看|聊聊|合作)", re.IGNORECASE),
 ]
@@ -201,7 +203,7 @@ def delegate():
         yield json.dumps({"step": "execute", "agent": target_agent, "status": "done", "data": g_resp}, ensure_ascii=False) + "\n"
 
         yield json.dumps({"step": "summary", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        summary = _call(from_agent, f"用户任务：「{original}」\n\n委派任务：{delegated_task[:200]}\n\n{target_name} 返回：\n{g_resp}\n\n请综合以上信息，给用户一个清晰完整的最终回复。")
+        summary = _call(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。")
         if summary.startswith("[Error]"):
             yield json.dumps({"step": "summary", "agent": from_agent, "status": "error", "data": summary}, ensure_ascii=False) + "\n"
             return
