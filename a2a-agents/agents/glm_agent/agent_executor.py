@@ -54,7 +54,7 @@ def _add_history(session_id, role, content):
     hist = _get_history(session_id)
     hist.append({"role": role, "content": content})
     if len(hist) > MAX_HISTORY * 2:
-        _history_store[session_id] = hist[-MAX_HISTORY:]
+        _history_store[session_id] = hist[-MAX_HISTORY * 2:]
     _session_timestamps[session_id] = _time.time()
 
 

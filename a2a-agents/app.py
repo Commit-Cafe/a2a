@@ -28,13 +28,22 @@ MAX_MESSAGE_LENGTH = 10000
 MAX_TASK_LENGTH = 5000
 VALID_AGENTS = ("claude", "glm")
 
+# 验证 API Keys
+claude_api_key = os.getenv("CLAUDE_API_KEY", "")
+glm_api_key = os.getenv("GLM_API_KEY", "")
+
+if not claude_api_key:
+    print("⚠️  警告: CLAUDE_API_KEY 未配置，Claude Agent 可能无法正常工作")
+if not glm_api_key:
+    print("⚠️  警告: GLM_API_KEY 未配置，GLM Agent 可能无法正常工作")
+
 claude_agent = ClaudeAgent(
-    api_key=os.getenv("CLAUDE_API_KEY", ""),
+    api_key=claude_api_key,
     base_url=os.getenv("CLAUDE_BASE_URL", "https://cc-vibe.com"),
     model=os.getenv("CLAUDE_MODEL", "claude-opus-4-6"),
 )
 glm_agent = GLMAgent(
-    api_key=os.getenv("GLM_API_KEY", ""),
+    api_key=glm_api_key,
     base_url=os.getenv("GLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
     model=os.getenv("GLM_MODEL", "glm-5.1"),
 )
@@ -118,6 +127,38 @@ def _call_direct(name, msg, session_id="system"):
         return _run_async(agent.invoke(msg, session_id=session_id))
     except Exception as e:
         return f"[Error] {e}"
+
+
+async def _call_streaming(name, msg, session_id, on_chunk):
+    """流式调用 Agent"""
+    agent = _get_agent(name)
+    try:
+        return await agent.invoke(msg, session_id=session_id, on_chunk=on_chunk)
+    except Exception as e:
+        return f"[Error] {e}"
+
+
+def _call_streaming_sync(name, msg, session_id):
+    """同步流式调用 Agent，用于生成器函数中"""
+    agent = _get_agent(name)
+    chunks = []
+
+    def collect_chunk(chunk):
+        chunks.append(chunk)
+
+    try:
+        # 使用同步方式调用，收集所有 chunks
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        result = loop.run_until_complete(agent.invoke(msg, session_id=session_id, on_chunk=collect_chunk))
+        loop.close()
+
+        # 逐个 yield chunks
+        for chunk in chunks:
+            yield chunk
+
+    except Exception as e:
+        yield f"[Error] {e}"
 
 
 def _is_aborted(req_id):
@@ -327,7 +368,7 @@ def collab():
     topic = data.get("topic", "")
     session_id = data.get("session_id", "default")
     req_id = data.get("req_id", "")
-    max_rounds = min(data.get("max_rounds", 3), 6)
+    max_rounds = min(data.get("max_rounds", 3), 20)  # 增加到 20 轮
 
     if not topic.strip():
         return jsonify({"error": "empty topic"}), 400
@@ -352,25 +393,41 @@ def collab():
             current_agent = "claude" if is_claude_turn else "glm"
             agent_name = "Claude" if is_claude_turn else "GLM-5.1"
 
+            # 判断是否是最后一轮
+            is_final_round = (round_num == max_rounds - 1)
+
             if round_num == 0:
                 prompt = f"请用3-4句话分析以下话题：{topic}"
             else:
                 prev_name = "GLM-5.1" if is_claude_turn else "Claude"
                 prev_text = last_glm if is_claude_turn else last_claude
-                prompt = (
-                    f"关于「{topic}」的讨论：\n"
-                    f"{prev_name}说：{prev_text}\n\n"
-                    f"请基于以上观点继续讨论，补充新角度或做总结。"
-                    f"如果你认为讨论已经足够充分，请在回复末尾加上 [DISCUSSION_END]"
-                )
+
+                if is_final_round:
+                    # 最后一轮，要求进行总结
+                    prompt = (
+                        f"关于「{topic}」的讨论：\n"
+                        f"{prev_name}说：{prev_text}\n\n"
+                        f"这是最后一轮发言，请对整个讨论进行总结陈词，回顾双方观点并给出你的最终立场。"
+                    )
+                else:
+                    prompt = (
+                        f"关于「{topic}」的讨论：\n"
+                        f"{prev_name}说：{prev_text}\n\n"
+                        f"请基于以上观点继续讨论，补充新角度或反驳对方观点。"
+                    )
 
             yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "running", "round": round_num + 1}, ensure_ascii=False) + "\n"
 
-            resp = _call_direct(current_agent, prompt, session_id)
+            # 流式输出
+            full_response = ""
+            for chunk in _call_streaming_sync(current_agent, prompt, session_id):
+                if chunk.startswith("[Error]"):
+                    yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "error", "data": chunk}, ensure_ascii=False) + "\n"
+                    return
+                full_response += chunk
+                yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "streaming", "data": chunk}, ensure_ascii=False) + "\n"
 
-            if resp.startswith("[Error]"):
-                yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "error", "data": resp}, ensure_ascii=False) + "\n"
-                return
+            resp = full_response
 
             if is_claude_turn:
                 last_claude = resp

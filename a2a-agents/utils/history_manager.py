@@ -160,19 +160,27 @@ class HistoryManager:
         """
         sessions = []
 
+        if not os.path.exists(self.storage_dir):
+            return sessions
+
         for filename in os.listdir(self.storage_dir):
             if filename.endswith(".json"):
                 file_path = os.path.join(self.storage_dir, filename)
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
 
-                sessions.append({
-                    "session_id": data["session_id"],
-                    "title": data["title"],
-                    "created_at": data["created_at"],
-                    "updated_at": data["updated_at"],
-                    "message_count": len(data["messages"])
-                })
+                    sessions.append({
+                        "session_id": data["session_id"],
+                        "title": data["title"],
+                        "created_at": data["created_at"],
+                        "updated_at": data["updated_at"],
+                        "message_count": len(data["messages"])
+                    })
+                except (json.JSONDecodeError, KeyError, IOError) as e:
+                    # 跳过损坏的文件
+                    print(f"警告: 无法读取会话文件 {filename}: {e}")
+                    continue
 
         # 按更新时间倒序排序
         sessions.sort(key=lambda x: x["updated_at"], reverse=True)
@@ -258,30 +266,38 @@ class HistoryManager:
         """
         results = []
 
+        if not os.path.exists(self.storage_dir):
+            return results
+
         for filename in os.listdir(self.storage_dir):
             if filename.endswith(".json"):
                 file_path = os.path.join(self.storage_dir, filename)
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
 
-                # 搜索标题和消息内容
-                if keyword.lower() in data["title"].lower():
-                    results.append({
-                        "session_id": data["session_id"],
-                        "title": data["title"],
-                        "created_at": data["created_at"],
-                        "match_type": "title"
-                    })
-                    continue
-
-                for msg in data["messages"]:
-                    if keyword.lower() in msg["content"].lower():
+                    # 搜索标题和消息内容
+                    if keyword.lower() in data["title"].lower():
                         results.append({
                             "session_id": data["session_id"],
                             "title": data["title"],
                             "created_at": data["created_at"],
-                            "match_type": "content"
+                            "match_type": "title"
                         })
-                        break
+                        continue
+
+                    for msg in data["messages"]:
+                        if keyword.lower() in msg["content"].lower():
+                            results.append({
+                                "session_id": data["session_id"],
+                                "title": data["title"],
+                                "created_at": data["created_at"],
+                                "match_type": "content"
+                            })
+                            break
+                except (json.JSONDecodeError, KeyError, IOError) as e:
+                    # 跳过损坏的文件
+                    print(f"警告: 无法读取会话文件 {filename}: {e}")
+                    continue
 
         return results

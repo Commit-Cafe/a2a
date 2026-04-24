@@ -230,11 +230,17 @@ async def execute_code(code: str) -> str:
         output_lines = []
 
         def _safe_print(*args, **kwargs):
-            output_lines.append(" ".join(str(a) for a in args))
+            if len(output_lines) < 100:  # 限制输出行数
+                output_lines.append(" ".join(str(a) for a in args))
 
         global_vars["__builtins__"]["print"] = _safe_print
 
-        exec(code, global_vars, local_vars)
+        # 使用 asyncio.wait_for 添加超时限制
+        loop = asyncio.get_event_loop()
+        await asyncio.wait_for(
+            loop.run_in_executor(None, exec, code, global_vars, local_vars),
+            timeout=5.0  # 5秒超时
+        )
 
         parts = []
         if output_lines:
@@ -245,6 +251,8 @@ async def execute_code(code: str) -> str:
         if not parts:
             return "代码执行成功（无输出）"
         return "\n\n".join(parts)
+    except asyncio.TimeoutError:
+        return "执行错误: 代码执行超时（最大 5 秒）"
     except Exception as e:
         return f"执行错误: {type(e).__name__}: {e}"
 

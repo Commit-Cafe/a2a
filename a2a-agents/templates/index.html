@@ -157,7 +157,10 @@ function glmHtml(t){return `<div class="msg msg-agent"><div class="avatar av-g">
 function agentHtml(agent,t){return agent==='glm'?glmHtml(t):claudeHtml(t)}
 function sysHtml(t){return `<div class="msg msg-system"><div class="bubble b-s">${esc(t)}</div></div>`}
 function errHtml(t){return `<div class="msg msg-system"><div class="bubble b-e"><b>⚠ Error</b><br>${esc(t)}</div></div>`}
-function thinkingHtml(){return `<div class="msg msg-system" id="thinking-msg"><div class="thinking">思考中 <span class="dots"><span></span><span></span><span></span></span></div></div>`}
+function thinkingHtml(agent){
+  const agentName=agent==='glm'?'GLM-5.1':agent==='claude'?'Claude':'Agent';
+  return `<div class="msg msg-system" id="thinking-msg"><div class="thinking">${agentName} 思考中 <span class="dots"><span></span><span></span><span></span></span></div></div>`;
+}
 function arrowHtml(d){return `<div class="flow-arrow"><span class="line"></span><span>${d}</span><span class="line"></span></div>`}
 function removeThinking(){const el=document.getElementById('thinking-msg');if(el)el.remove()}
 function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3000)}
@@ -173,7 +176,7 @@ function stopChat(page){
   if(ctrl){ctrl.abort();delete currentControllers[page]}
   removeThinking();
   const box=document.getElementById('chat-'+page);
-  const streaming=document.getElementById('streaming-msg');
+  const streaming=document.getElementById('streaming-msg-'+page);
   if(streaming){const bubble=streaming.querySelector('.bubble');if(bubble){bubble.classList.remove('cursor-blink');const ct=bubble.querySelector('.cursor-blink');if(ct)ct.remove()}streaming.removeAttribute('id')}
   setSending(page,false);
 }
@@ -182,13 +185,18 @@ function appendStreamMsg(box,agent){
   const agentClass=agent==='glm'?'b-g':'b-c';
   const avClass=agent==='glm'?'av-g':'av-c';
   const agentName=agent==='glm'?'GLM-5.1':'Claude';
-  const id='streaming-msg';
-  let el=document.getElementById(id);
-  if(!el){
-    const html=`<div class="msg msg-agent" id="${id}"><div class="avatar ${avClass}">${agentName[0]}</div><div class="msg-body"><div class="msg-name">${agentName} <span class="msg-time">${ts()}</span></div><div class="bubble ${agentClass} cursor-blink"></div></div></div>`;
-    box.insertAdjacentHTML('beforeend',html);
-    el=document.getElementById(id);
+  const id='streaming-msg-'+agent;
+
+  // 移除旧的流式消息 ID（如果存在），确保每次都创建新消息
+  const oldEl=document.getElementById(id);
+  if(oldEl){
+    oldEl.removeAttribute('id');
   }
+
+  // 创建新的流式消息元素
+  const html=`<div class="msg msg-agent" id="${id}"><div class="avatar ${avClass}">${agentName[0]}</div><div class="msg-body"><div class="msg-name">${agentName} <span class="msg-time">${ts()}</span></div><div class="bubble ${agentClass} cursor-blink"></div></div></div>`;
+  box.insertAdjacentHTML('beforeend',html);
+  const el=document.getElementById(id);
   return el?el.querySelector('.bubble'):null;
 }
 
@@ -196,7 +204,7 @@ async function sendChat(agent){
   const input=document.getElementById('input-'+agent);const msg=input.value.trim();
   if(!msg)return;input.value='';
   clearEmpty(agent);const box=document.getElementById('chat-'+agent);
-  box.insertAdjacentHTML('beforeend',userHtml(msg));box.insertAdjacentHTML('beforeend',thinkingHtml());scroll(box);
+  box.insertAdjacentHTML('beforeend',userHtml(msg));box.insertAdjacentHTML('beforeend',thinkingHtml(agent));scroll(box);
   setSending(agent,true);
   const reqId=genReqId();
   try{
@@ -264,7 +272,7 @@ async function runDelegate(from,target,task,original,sourcePage){
         if(!line.trim())continue;
         try{
           const d=JSON.parse(line);
-          if(d.status==='running'){const name=d.agent==='glm'?'GLM-5.1':'Claude';collabBox.insertAdjacentHTML('beforeend',thinkingHtml());scroll(collabBox)}
+          if(d.status==='running'){const name=d.agent==='glm'?'GLM-5.1':'Claude';collabBox.insertAdjacentHTML('beforeend',thinkingHtml(d.agent));scroll(collabBox)}
           else if(d.status==='done'){
             removeThinking();collabBox.insertAdjacentHTML('beforeend',agentHtml(d.agent,d.data));
             if(d.step==='analyze')collabBox.insertAdjacentHTML('beforeend',arrowHtml(`${fromName} ➡️ ${targetName}`));
@@ -283,15 +291,26 @@ async function sendCollab(){
   if(!msg)return;input.value='';
   clearEmpty('collab');const box=document.getElementById('chat-collab');
   box.insertAdjacentHTML('beforeend',userHtml(msg));scroll(box);
-  await runCollab(msg);
+
+  // 智能提取轮次数：查找"X轮"、"X回合"、"X辩"等关键词
+  let maxRounds=3;  // 默认3轮
+  const roundMatch=msg.match(/(\d+)\s*[轮回合辩]/);
+  if(roundMatch){
+    const num=parseInt(roundMatch[1]);
+    if(num>0 && num<=20){
+      maxRounds=num*2;  // 如果是"4轮"，实际需要8次发言（每方4次）
+    }
+  }
+
+  await runCollab(msg,maxRounds);
 }
 
-async function runCollab(topic){
+async function runCollab(topic,maxRounds=3){
   const box=document.getElementById('chat-collab');setSending('collab',true);
   const reqId=genReqId();
   try{
     const ctrl=new AbortController();currentControllers['collab']=ctrl;
-    const resp=await fetch('/api/collab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic,session_id:sessionId,req_id}),signal:ctrl.signal});
+    const resp=await fetch('/api/collab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic,session_id:sessionId,req_id:reqId,max_rounds:maxRounds}),signal:ctrl.signal});
     const reader=resp.body.getReader();const decoder=new TextDecoder();let buffer='';
     while(true){
       const{done,value}=await reader.read();if(done)break;
@@ -300,13 +319,36 @@ async function runCollab(topic){
         if(!line.trim())continue;
         try{
           const d=JSON.parse(line);
-          if(d.status==='running'){const name=d.agent==='glm'?'GLM-5.1':'Claude';const roundLabel=d.round?`Round ${d.round}`:'';box.insertAdjacentHTML('beforeend',thinkingHtml());scroll(box)}
+          if(d.status==='running'){
+            const name=d.agent==='glm'?'GLM-5.1':'Claude';
+            const roundLabel=d.round?`Round ${d.round}`:'';
+            box.insertAdjacentHTML('beforeend',thinkingHtml(d.agent));
+            scroll(box);
+          }
+          else if(d.status==='chunk'){
+            // 流式输出：逐块追加内容
+            removeThinking();
+            let streamDiv=document.getElementById(`streaming-collab-${d.agent}`);
+            if(!streamDiv){
+              const html=`<div class="msg ${d.agent}" id="streaming-collab-${d.agent}"><strong>${d.agent==='claude'?'Claude':'GLM-5.1'}:</strong> <span class="content"></span></div>`;
+              box.insertAdjacentHTML('beforeend',html);
+              streamDiv=document.getElementById(`streaming-collab-${d.agent}`);
+            }
+            const contentSpan=streamDiv.querySelector('.content');
+            contentSpan.textContent+=d.data;
+            scroll(box);
+          }
           else if(d.status==='done'){
-            removeThinking();box.insertAdjacentHTML('beforeend',agentHtml(d.agent,d.data));
+            // 完成：移除流式元素，添加最终消息和箭头
+            const streamDiv=document.getElementById(`streaming-collab-${d.agent}`);
+            if(streamDiv)streamDiv.remove();
+            removeThinking();
+            box.insertAdjacentHTML('beforeend',agentHtml(d.agent,d.data));
             const isClaude=d.agent==='claude';
             box.insertAdjacentHTML('beforeend',arrowHtml(isClaude?'Claude ➡️ GLM-5.1':'GLM-5.1 ➡️ Claude'));
             scroll(box);
-          }else if(d.status==='error'){removeThinking();box.insertAdjacentHTML('beforeend',errHtml(d.data));scroll(box)}
+          }
+          else if(d.status==='error'){removeThinking();box.insertAdjacentHTML('beforeend',errHtml(d.data));scroll(box)}
           else if(d.step==='completed'){removeThinking();box.insertAdjacentHTML('beforeend',sysHtml('✅ 协作讨论完成！'));scroll(box)}
           else if(d.step==='aborted'){removeThinking();box.insertAdjacentHTML('beforeend',sysHtml('⏹ 已停止'));scroll(box)}
         }catch(e){}
