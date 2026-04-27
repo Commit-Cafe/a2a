@@ -7,6 +7,7 @@ import re
 import time
 import threading
 import uuid
+import atexit
 
 from agents import proto_compat  # noqa: F401
 from agents.claude_agent.agent_executor import ClaudeAgent
@@ -26,6 +27,7 @@ app.config["JSON_AS_ASCII"] = False
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 
+# 配置常量
 MAX_MESSAGE_LENGTH = 10000
 MAX_TASK_LENGTH = 5000
 VALID_AGENTS = ("claude", "glm")
@@ -66,10 +68,17 @@ def _get_loop():
     return _loop
 
 
-def _run_async(coro):
+def _run_async(coro, timeout=180):
     loop = _get_loop()
     future = asyncio.run_coroutine_threadsafe(coro, loop)
-    return future.result(timeout=300)
+    try:
+        return future.result(timeout=timeout)
+    except asyncio.TimeoutError:
+        future.cancel()
+        raise TimeoutError(f"异步操作超时（{timeout}秒）")
+    except Exception as e:
+        logger.error(f"异步操作失败: {type(e).__name__}: {e}")
+        raise
 
 
 abort_events = {}
@@ -110,15 +119,31 @@ _cleanup_thread = threading.Thread(target=_periodic_abort_cleanup, daemon=True)
 _cleanup_thread.start()
 
 
+def _shutdown_loop():
+    """优雅关闭事件循环和 HTTP 客户端"""
+    global _loop
+    if _loop and not _loop.is_closed():
+        _loop.call_soon_threadsafe(_loop.stop)
+        if _loop_thread:
+            _loop_thread.join(timeout=5)
+        _loop.close()
+    # 关闭 Agent HTTP 客户端
+    try:
+        _run_async(claude_agent.close())
+        _run_async(glm_agent.close())
+    except Exception as e:
+        logger.error(f"关闭 HTTP 客户端失败: {e}")
+
+
+atexit.register(_shutdown_loop)
+
+
 def _is_similar(text1, text2, threshold=0.8):
+    """使用 SequenceMatcher 计算文本相似度"""
     if not text1 or not text2:
         return False
-    min_len = min(len(text1), len(text2))
-    max_len = max(len(text1), len(text2))
-    if min_len == 0:
-        return False
-    match_count = sum(1 for a, b in zip(text1, text2) if a == b)
-    ratio = match_count / max_len
+    from difflib import SequenceMatcher
+    ratio = SequenceMatcher(None, text1, text2).ratio()
     return ratio > threshold
 
 _VERB = r"(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成|回答|解释|翻译|总结|对比|评估|规划|设计|优化|测试|检查|审阅|给出|列出|推荐|描述|说明)"

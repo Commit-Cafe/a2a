@@ -129,6 +129,12 @@ class ClaudeAgent:
         self.model = model
         self._use_native_tools = None
 
+    async def close(self):
+        """关闭共享的 HTTP 客户端"""
+        global _shared_client
+        if _shared_client and not _shared_client.is_closed:
+            await _shared_client.aclose()
+
     async def _detect_native_tools(self):
         cache_key = f"{self.base_url}:{self.model}"
         if cache_key in _native_tools_cache:

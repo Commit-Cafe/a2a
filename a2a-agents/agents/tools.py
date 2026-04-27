@@ -12,6 +12,20 @@ import httpx
 
 
 # ──────────────────────────────────────────────
+#  配置常量
+# ──────────────────────────────────────────────
+
+# Web Fetch 配置
+MAX_FETCH_CONTENT_LENGTH = 15000
+MAX_FETCH_RETURN_LENGTH = 12000
+
+# Code Execution 配置
+MAX_CODE_LENGTH = 2000
+MAX_CODE_OUTPUT_LINES = 100
+CODE_EXECUTION_TIMEOUT = 5.0
+
+
+# ──────────────────────────────────────────────
 #  Todo Store (P1: 任务规划)
 # ──────────────────────────────────────────────
 
@@ -59,12 +73,22 @@ async def todo_read(session_id: str = "default") -> str:
 # ──────────────────────────────────────────────
 
 BLOCKED_HOSTS = {
-    "localhost", "127.0.0.1", "0.0.0.0",
+    "localhost", "127.0.0.1", "0.0.0.0", "::1",
     "169.254.169.254",
-    "metadata.google.internal",
+    "metadata.google.internal", "metadata", "metadata.azure.com",
 }
 
 BLOCKED_SUFFIXES = (".local", ".internal", ".intranet")
+
+BLOCKED_NETWORKS = [
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+]
 
 
 async def web_fetch(url: str) -> str:
@@ -84,10 +108,19 @@ async def web_fetch(url: str) -> str:
             import socket
             try:
                 addr_info = socket.getaddrinfo(hostname, None)
-                if addr_info:
-                    addr = ipaddress.ip_address(addr_info[0][4][0])
-                    if addr.is_private or addr.is_loopback or addr.is_reserved:
-                        return "禁止访问内网或私有地址"
+                for family, _, _, _, sockaddr in addr_info:
+                    try:
+                        ip = ipaddress.ip_address(sockaddr[0])
+
+                        # 检查是否在黑名单网络中
+                        for network in BLOCKED_NETWORKS:
+                            if ip in network:
+                                return "禁止访问内网或私有地址"
+
+                        if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local:
+                            return "禁止访问内网或私有地址"
+                    except ValueError:
+                        pass
             except (socket.gaierror, ValueError):
                 pass
     except Exception:
@@ -101,8 +134,8 @@ async def web_fetch(url: str) -> str:
             content_type = r.headers.get("content-type", "")
             text = r.text
 
-            if len(text) > 15000:
-                text = text[:15000] + "\n\n... [内容已截断]"
+            if len(text) > MAX_FETCH_CONTENT_LENGTH:
+                text = text[:MAX_FETCH_CONTENT_LENGTH] + "\n\n... [内容已截断]"
 
             if "html" in content_type:
                 text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL | re.IGNORECASE)
@@ -110,7 +143,7 @@ async def web_fetch(url: str) -> str:
                 text = re.sub(r'<[^>]+>', ' ', text)
                 text = re.sub(r'\s+', ' ', text).strip()
 
-            return text[:12000]
+            return text[:MAX_FETCH_RETURN_LENGTH]
     except httpx.TimeoutException:
         return f"请求超时: {url}"
     except httpx.RequestError as e:
@@ -307,8 +340,8 @@ _SAFE_BUILTINS = {
     "range": range, "round": round, "sorted": sorted, "enumerate": enumerate,
     "zip": zip, "map": map, "filter": filter, "all": all, "any": any,
     "int": int, "float": float, "str": str, "bool": bool, "list": list,
-    "dict": dict, "set": set, "tuple": tuple, "type": type, "isinstance": isinstance,
-    "print": print, "repr": repr, "hash": hash, "reversed": reversed,
+    "dict": dict, "set": set, "tuple": tuple, "reversed": reversed,
+    "print": print, "repr": repr,
     "math": math, "random": random, "json": json,
 }
 
@@ -318,6 +351,13 @@ _FORBIDDEN_NAMES = {
     "input", "breakpoint", "exit", "quit",
     "os", "sys", "subprocess", "socket", "shutil", "pathlib",
     "ctypes", "signal", "threading", "multiprocessing",
+    "type", "isinstance", "hash", "hasattr",
+}
+
+_DANGEROUS_ATTRS = {
+    "__class__", "__bases__", "__subclasses__", "__globals__",
+    "__code__", "__dict__", "__mro__", "__init__", "__new__",
+    "__builtins__", "__import__", "__loader__", "__spec__",
 }
 
 
@@ -335,15 +375,18 @@ def _validate_code_safety(code: str) -> str | None:
                 return f"不允许调用: {node.func.id}"
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             return f"不允许访问: {node.id}"
-        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-            return f"不允许访问: {node.attr}"
+        if isinstance(node, ast.Attribute):
+            if node.attr in _DANGEROUS_ATTRS:
+                return f"不允许访问危险属性: {node.attr}"
+            if node.attr.startswith("__"):
+                return f"不允许访问: {node.attr}"
 
     return None
 
 
 async def execute_code(code: str) -> str:
-    if not code or len(code) > 2000:
-        return "代码为空或过长（最大 2000 字符）"
+    if not code or len(code) > MAX_CODE_LENGTH:
+        return f"代码为空或过长（最大 {MAX_CODE_LENGTH} 字符）"
 
     error = _validate_code_safety(code)
     if error:
@@ -356,7 +399,7 @@ async def execute_code(code: str) -> str:
         output_lines = []
 
         def _safe_print(*args, **kwargs):
-            if len(output_lines) < 100:
+            if len(output_lines) < MAX_CODE_OUTPUT_LINES:
                 output_lines.append(" ".join(str(a) for a in args))
 
         global_vars["__builtins__"]["print"] = _safe_print
@@ -364,7 +407,7 @@ async def execute_code(code: str) -> str:
         loop = asyncio.get_event_loop()
         await asyncio.wait_for(
             loop.run_in_executor(None, exec, code, global_vars, local_vars),
-            timeout=5.0
+            timeout=CODE_EXECUTION_TIMEOUT
         )
 
         parts = []
@@ -377,7 +420,7 @@ async def execute_code(code: str) -> str:
             return "代码执行成功（无输出）"
         return "\n\n".join(parts)
     except asyncio.TimeoutError:
-        return "执行错误: 代码执行超时（最大 5 秒）"
+        return f"执行错误: 代码执行超时（最大 {CODE_EXECUTION_TIMEOUT} 秒）"
     except Exception as e:
         return f"执行错误: {type(e).__name__}: {e}"
 

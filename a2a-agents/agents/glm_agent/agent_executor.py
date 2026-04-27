@@ -63,6 +63,12 @@ class GLMAgent:
         self.base_url = base_url.rstrip("/")
         self.model = model
 
+    async def close(self):
+        """关闭共享的 HTTP 客户端"""
+        global _shared_client
+        if _shared_client and not _shared_client.is_closed:
+            await _shared_client.aclose()
+
     async def invoke(self, user_message: str, session_id: str = "default", on_chunk=None) -> str:
         hist = _session.get_history(session_id)
         messages = [{"role": "system", "content": self.SYSTEM_PROMPT}]
