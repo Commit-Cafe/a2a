@@ -520,6 +520,184 @@ def collab():
     return Response(generate(), mimetype="text/event-stream")
 
 
+# ──────────────────────────────────────────────
+#  编程协作场景 API (Programming Collaboration)
+# ──────────────────────────────────────────────
+
+@app.route("/api/project/analyze", methods=["POST"])
+def project_analyze():
+    """场景1: 项目需求分析与技术选型"""
+    data = request.json
+    requirements = data.get("requirements", "")
+
+    if not requirements or len(requirements) > MAX_TASK_LENGTH:
+        return jsonify({"error": "需求描述无效或过长"}), 400
+
+    try:
+        # 1. Claude 分析需求
+        claude_analysis = _run_async(claude_agent.invoke(
+            f"作为架构师，分析以下项目需求，提出技术方案（包括技术栈、架构设计、模块划分）：\n\n{requirements}",
+            session_id="project_analyze"
+        ))
+
+        # 2. GLM 补充建议
+        glm_suggestion = _run_async(glm_agent.invoke(
+            f"基于以下技术方案，补充中文技术生态的建议（如国内可用的替代方案、部署建议等）：\n\nClaude的技术方案：\n{claude_analysis}",
+            session_id="project_analyze"
+        ))
+
+        # 3. Claude 总结
+        summary = _run_async(claude_agent.invoke(
+            f"总结最终的技术选型建议：\n\nClaude方案：\n{claude_analysis}\n\nGLM建议：\n{glm_suggestion}",
+            session_id="project_analyze"
+        ))
+
+        return jsonify({
+            "success": True,
+            "analysis": claude_analysis,
+            "suggestion": glm_suggestion,
+            "summary": summary
+        })
+    except Exception as e:
+        logger.error(f"项目分析失败: {type(e).__name__}: {e}")
+        return jsonify({"error": f"分析失败: {type(e).__name__}"}), 500
+
+
+@app.route("/api/project/breakdown", methods=["POST"])
+def project_breakdown():
+    """场景2: 任务分解与分工"""
+    data = request.json
+    tech_plan = data.get("tech_plan", "")
+    project_name = data.get("project_name", "未命名项目")
+
+    if not tech_plan or len(tech_plan) > MAX_TASK_LENGTH:
+        return jsonify({"error": "技术方案无效或过长"}), 400
+
+    try:
+        # 1. Claude 分解任务
+        tasks = _run_async(claude_agent.invoke(
+            f"将以下技术方案分解为具体任务，定义模块接口和依赖关系：\n\n{tech_plan}\n\n"
+            "要求：\n1. 每个任务包含：任务ID、标题、描述、依赖关系\n2. 定义清晰的模块接口\n3. 按优先级排序",
+            session_id="project_breakdown"
+        ))
+
+        # 2. GLM 评估
+        evaluation = _run_async(glm_agent.invoke(
+            f"为以下任务分配优先级（P0/P1/P2）和评估工作量（小时）：\n\n{tasks}",
+            session_id="project_breakdown"
+        ))
+
+        # 3. 保存任务清单
+        project_id = str(uuid.uuid4())[:8]
+        project_dir = f"projects/{project_id}"
+
+        # 使用文件操作工具保存
+        from agents.tools import write_file
+        task_data = {
+            "project_id": project_id,
+            "project_name": project_name,
+            "tech_plan": tech_plan,
+            "tasks": tasks,
+            "evaluation": evaluation,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "planning"
+        }
+
+        _run_async(write_file(
+            f"{project_dir}/project.json",
+            json.dumps(task_data, ensure_ascii=False, indent=2)
+        ))
+
+        return jsonify({
+            "success": True,
+            "project_id": project_id,
+            "project_name": project_name,
+            "tasks": tasks,
+            "evaluation": evaluation
+        })
+    except Exception as e:
+        logger.error(f"任务分解失败: {type(e).__name__}: {e}")
+        return jsonify({"error": f"分解失败: {type(e).__name__}"}), 500
+
+
+@app.route("/api/project/implement", methods=["POST"])
+def project_implement():
+    """场景3: 代码实现与审查"""
+    data = request.json
+    task_description = data.get("task", "")
+    project_id = data.get("project_id", "")
+    file_name = data.get("file_name", "main.py")
+
+    if not task_description or len(task_description) > MAX_TASK_LENGTH:
+        return jsonify({"error": "任务描述无效或过长"}), 400
+
+    if not project_id:
+        return jsonify({"error": "缺少 project_id"}), 400
+
+    try:
+        # 1. Claude 实现代码
+        code = _run_async(claude_agent.invoke(
+            f"实现以下任务的代码：\n\n{task_description}\n\n"
+            "要求：\n1. 包含完整的函数、类定义\n2. 添加中文注释\n3. 包含类型注解\n4. 遵循PEP 8规范",
+            session_id=f"implement_{project_id}"
+        ))
+
+        # 2. GLM 代码审查
+        review = _run_async(glm_agent.invoke(
+            f"审查以下代码，指出问题和改进建议：\n\n```python\n{code}\n```\n\n"
+            "审查要点：\n1. 逻辑正确性\n2. 安全性\n3. 性能\n4. 代码风格",
+            session_id=f"review_{project_id}"
+        ))
+
+        # 3. 如果有问题，Claude 修复
+        final_code = code
+        if any(keyword in review for keyword in ["问题", "错误", "建议修改", "需要改进"]):
+            fixed_code = _run_async(claude_agent.invoke(
+                f"根据审查意见修复代码：\n\n原代码：\n```python\n{code}\n```\n\n审查意见：\n{review}",
+                session_id=f"fix_{project_id}"
+            ))
+            final_code = fixed_code
+
+        # 4. 保存代码文件
+        from agents.tools import write_file
+        file_path = f"projects/{project_id}/src/{file_name}"
+        save_result = _run_async(write_file(file_path, final_code))
+
+        return jsonify({
+            "success": True,
+            "code": final_code,
+            "review": review,
+            "file_path": file_path,
+            "save_result": save_result
+        })
+    except Exception as e:
+        logger.error(f"代码实现失败: {type(e).__name__}: {e}")
+        return jsonify({"error": f"实现失败: {type(e).__name__}"}), 500
+
+
+@app.route("/api/project/status/<project_id>", methods=["GET"])
+def project_status(project_id):
+    """查询项目状态"""
+    try:
+        from agents.tools import read_file
+        project_file = f"projects/{project_id}/project.json"
+        content = _run_async(read_file(project_file))
+
+        if "文件不存在" in content or "安全检查未通过" in content:
+            return jsonify({"error": "项目不存在"}), 404
+
+        # 提取 JSON 内容（去除文件信息前缀）
+        json_start = content.find("{")
+        if json_start != -1:
+            project_data = json.loads(content[json_start:])
+            return jsonify({"success": True, "project": project_data})
+        else:
+            return jsonify({"error": "项目数据格式错误"}), 500
+    except Exception as e:
+        logger.error(f"查询项目状态失败: {type(e).__name__}: {e}")
+        return jsonify({"error": f"查询失败: {type(e).__name__}"}), 500
+
+
 @app.route("/api/history")
 def history():
     sessions = history_manager.list_sessions()

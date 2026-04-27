@@ -6,7 +6,10 @@ import operator
 import math
 import random
 import re
+import os
+import subprocess
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import httpx
 
@@ -23,6 +26,30 @@ MAX_FETCH_RETURN_LENGTH = 12000
 MAX_CODE_LENGTH = 2000
 MAX_CODE_OUTPUT_LINES = 100
 CODE_EXECUTION_TIMEOUT = 5.0
+
+# File Operations 配置
+MAX_FILE_SIZE = 1024 * 1024  # 1MB
+MAX_FILE_READ_SIZE = 500 * 1024  # 500KB
+COMMAND_TIMEOUT = 30.0
+
+# 工作目录白名单（可通过环境变量配置）
+ALLOWED_WORKSPACES = [
+    os.path.abspath(os.getenv("WORKSPACE_DIR", "./workspace")),
+    os.path.abspath(os.getenv("PROJECTS_DIR", "./projects")),
+]
+
+# 命令白名单
+ALLOWED_COMMANDS = {
+    "git": ["status", "log", "diff", "add", "commit", "push", "pull", "branch", "checkout", "clone", "init"],
+    "npm": ["install", "run", "test", "build", "start", "list"],
+    "python": ["-m", "-c", "--version"],
+    "pip": ["install", "list", "show", "freeze"],
+    "node": ["--version"],
+    "ls": [],
+    "pwd": [],
+    "cat": [],
+    "echo": [],
+}
 
 
 # ──────────────────────────────────────────────
@@ -426,6 +453,276 @@ async def execute_code(code: str) -> str:
 
 
 # ──────────────────────────────────────────────
+#  文件操作工具 (File Operations)
+# ──────────────────────────────────────────────
+
+def _validate_path(path: str) -> tuple[bool, str]:
+    """验证路径是否在允许的工作空间内"""
+    try:
+        abs_path = os.path.abspath(path)
+
+        # 检查路径遍历攻击
+        if ".." in path or path.startswith("/"):
+            return False, "禁止使用路径遍历（..）或绝对路径"
+
+        # 检查是否在白名单工作空间内
+        for workspace in ALLOWED_WORKSPACES:
+            if abs_path.startswith(workspace):
+                return True, abs_path
+
+        return False, f"路径必须在允许的工作空间内: {', '.join(ALLOWED_WORKSPACES)}"
+    except Exception as e:
+        return False, f"路径验证失败: {type(e).__name__}"
+
+
+async def read_file(path: str) -> str:
+    """读取文件内容"""
+    if not path or len(path) > 500:
+        return "路径无效或过长"
+
+    valid, result = _validate_path(path)
+    if not valid:
+        return f"⚠️ 安全检查未通过: {result}"
+
+    abs_path = result
+
+    try:
+        if not os.path.exists(abs_path):
+            return f"文件不存在: {path}"
+
+        if not os.path.isfile(abs_path):
+            return f"不是文件: {path}"
+
+        file_size = os.path.getsize(abs_path)
+        if file_size > MAX_FILE_READ_SIZE:
+            return f"文件过大（{file_size} 字节），最大支持 {MAX_FILE_READ_SIZE} 字节"
+
+        with open(abs_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        return f"📄 文件: {path}\n📏 大小: {file_size} 字节\n\n{content}"
+    except UnicodeDecodeError:
+        return f"文件编码错误，无法读取为文本: {path}"
+    except PermissionError:
+        return f"权限不足，无法读取文件: {path}"
+    except Exception as e:
+        return f"读取文件失败: {type(e).__name__}: {e}"
+
+
+async def write_file(path: str, content: str) -> str:
+    """写入文件内容"""
+    if not path or len(path) > 500:
+        return "路径无效或过长"
+
+    if not content:
+        return "内容不能为空"
+
+    if len(content) > MAX_FILE_SIZE:
+        return f"内容过大（{len(content)} 字节），最大支持 {MAX_FILE_SIZE} 字节"
+
+    valid, result = _validate_path(path)
+    if not valid:
+        return f"⚠️ 安全检查未通过: {result}"
+
+    abs_path = result
+
+    try:
+        # 确保父目录存在
+        parent_dir = os.path.dirname(abs_path)
+        os.makedirs(parent_dir, exist_ok=True)
+
+        with open(abs_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        file_size = os.path.getsize(abs_path)
+        return f"✅ 文件已写入: {path}\n📏 大小: {file_size} 字节"
+    except PermissionError:
+        return f"权限不足，无法写入文件: {path}"
+    except Exception as e:
+        return f"写入文件失败: {type(e).__name__}: {e}"
+
+
+async def list_directory(path: str = ".") -> str:
+    """列出目录内容"""
+    if len(path) > 500:
+        return "路径过长"
+
+    valid, result = _validate_path(path)
+    if not valid:
+        return f"⚠️ 安全检查未通过: {result}"
+
+    abs_path = result
+
+    try:
+        if not os.path.exists(abs_path):
+            return f"目录不存在: {path}"
+
+        if not os.path.isdir(abs_path):
+            return f"不是目录: {path}"
+
+        entries = []
+        for entry in sorted(os.listdir(abs_path)):
+            entry_path = os.path.join(abs_path, entry)
+            if os.path.isdir(entry_path):
+                entries.append(f"📁 {entry}/")
+            else:
+                size = os.path.getsize(entry_path)
+                entries.append(f"📄 {entry} ({size} 字节)")
+
+        if not entries:
+            return f"📂 目录为空: {path}"
+
+        return f"📂 目录: {path}\n\n" + "\n".join(entries)
+    except PermissionError:
+        return f"权限不足，无法访问目录: {path}"
+    except Exception as e:
+        return f"列出目录失败: {type(e).__name__}: {e}"
+
+
+def _validate_command(command: str) -> tuple[bool, str]:
+    """验证命令是否在白名单内"""
+    parts = command.split()
+    if not parts:
+        return False, "命令为空"
+
+    cmd = parts[0]
+    if cmd not in ALLOWED_COMMANDS:
+        return False, f"命令不在白名单内: {cmd}。允许的命令: {', '.join(ALLOWED_COMMANDS.keys())}"
+
+    # 检查子命令
+    allowed_subcmds = ALLOWED_COMMANDS[cmd]
+    if allowed_subcmds and len(parts) > 1:
+        subcmd = parts[1]
+        # 跳过以 - 开头的参数
+        if not subcmd.startswith("-") and subcmd not in allowed_subcmds:
+            return False, f"子命令不在白名单内: {cmd} {subcmd}。允许的子命令: {', '.join(allowed_subcmds)}"
+
+    return True, ""
+
+
+async def run_command(command: str, cwd: str = ".") -> str:
+    """执行 Shell 命令"""
+    if not command or len(command) > 1000:
+        return "命令无效或过长"
+
+    # 验证命令
+    valid, error = _validate_command(command)
+    if not valid:
+        return f"⚠️ 安全检查未通过: {error}"
+
+    # 验证工作目录
+    valid, result = _validate_path(cwd)
+    if not valid:
+        return f"⚠️ 工作目录安全检查未通过: {result}"
+
+    abs_cwd = result
+
+    try:
+        process = await asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=abs_cwd
+        )
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=COMMAND_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            process.kill()
+            return f"⏱️ 命令执行超时（最大 {COMMAND_TIMEOUT} 秒）"
+
+        output_parts = []
+        if stdout:
+            output_parts.append(f"📤 标准输出:\n{stdout.decode('utf-8', errors='replace')}")
+        if stderr:
+            output_parts.append(f"⚠️ 标准错误:\n{stderr.decode('utf-8', errors='replace')}")
+
+        exit_code = process.returncode
+        status = "✅ 成功" if exit_code == 0 else f"❌ 失败 (退出码: {exit_code})"
+
+        result_text = f"🔧 命令: {command}\n📂 工作目录: {cwd}\n{status}\n\n"
+        if output_parts:
+            result_text += "\n\n".join(output_parts)
+        else:
+            result_text += "（无输出）"
+
+        return result_text
+    except Exception as e:
+        return f"执行命令失败: {type(e).__name__}: {e}"
+
+
+async def analyze_code(path: str, language: str = "python") -> str:
+    """分析代码文件结构"""
+    if not path or len(path) > 500:
+        return "路径无效或过长"
+
+    valid, result = _validate_path(path)
+    if not valid:
+        return f"⚠️ 安全检查未通过: {result}"
+
+    abs_path = result
+
+    try:
+        if not os.path.exists(abs_path):
+            return f"文件不存在: {path}"
+
+        if not os.path.isfile(abs_path):
+            return f"不是文件: {path}"
+
+        with open(abs_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        if language.lower() == "python":
+            try:
+                tree = ast.parse(code)
+
+                functions = []
+                classes = []
+                imports = []
+
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.FunctionDef):
+                        args = [arg.arg for arg in node.args.args]
+                        functions.append(f"  - {node.name}({', '.join(args)})")
+                    elif isinstance(node, ast.ClassDef):
+                        methods = [n.name for n in node.body if isinstance(n, ast.FunctionDef)]
+                        classes.append(f"  - {node.name} (方法: {', '.join(methods)})")
+                    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                        if isinstance(node, ast.Import):
+                            for alias in node.names:
+                                imports.append(f"  - import {alias.name}")
+                        else:
+                            module = node.module or ""
+                            names = [alias.name for alias in node.names]
+                            imports.append(f"  - from {module} import {', '.join(names)}")
+
+                result_parts = [f"🐍 Python 代码分析: {path}\n"]
+
+                if imports:
+                    result_parts.append(f"📦 导入 ({len(imports)}):\n" + "\n".join(imports[:10]))
+                if classes:
+                    result_parts.append(f"🏛️ 类 ({len(classes)}):\n" + "\n".join(classes[:10]))
+                if functions:
+                    result_parts.append(f"⚙️ 函数 ({len(functions)}):\n" + "\n".join(functions[:10]))
+
+                if not (imports or classes or functions):
+                    result_parts.append("（未发现函数、类或导入）")
+
+                return "\n\n".join(result_parts)
+            except SyntaxError as e:
+                return f"Python 语法错误: {e}"
+        else:
+            return f"暂不支持 {language} 语言的代码分析"
+    except UnicodeDecodeError:
+        return f"文件编码错误: {path}"
+    except Exception as e:
+        return f"代码分析失败: {type(e).__name__}: {e}"
+
+
+# ──────────────────────────────────────────────
 #  工具注册表
 # ──────────────────────────────────────────────
 
@@ -509,6 +806,64 @@ TOOL_DEFINITIONS = [
             "required": []
         }
     },
+    {
+        "name": "read_file",
+        "description": "读取文件内容。支持读取代码文件、配置文件、文本文件等。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "文件路径（相对于工作空间）"}
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "write_file",
+        "description": "写入文件内容。可用于创建新文件或覆盖现有文件。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "文件路径（相对于工作空间）"},
+                "content": {"type": "string", "description": "要写入的文件内容"}
+            },
+            "required": ["path", "content"]
+        }
+    },
+    {
+        "name": "list_directory",
+        "description": "列出目录中的文件和子目录。用于浏览项目结构。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "目录路径（相对于工作空间），默认为当前目录"}
+            },
+            "required": []
+        }
+    },
+    {
+        "name": "run_command",
+        "description": "执行 Shell 命令（仅限白名单命令：git, npm, python, pip 等）。用于运行测试、构建项目、Git 操作等。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "要执行的命令"},
+                "cwd": {"type": "string", "description": "工作目录（相对于工作空间），默认为当前目录"}
+            },
+            "required": ["command"]
+        }
+    },
+    {
+        "name": "analyze_code",
+        "description": "分析代码文件结构，提取函数、类、导入等信息。目前支持 Python 代码分析。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "代码文件路径"},
+                "language": {"type": "string", "description": "编程语言，默认为 python"}
+            },
+            "required": ["path"]
+        }
+    },
 ]
 
 TOOL_MAP = {
@@ -519,6 +874,11 @@ TOOL_MAP = {
     "execute_code": execute_code,
     "todo_write": todo_write,
     "todo_read": todo_read,
+    "read_file": read_file,
+    "write_file": write_file,
+    "list_directory": list_directory,
+    "run_command": run_command,
+    "analyze_code": analyze_code,
 }
 
 

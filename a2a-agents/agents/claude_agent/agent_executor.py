@@ -99,12 +99,20 @@ class ClaudeAgent:
         "- web_fetch(url) → When user asks to read content from a specific URL.\n"
         "- execute_code(code) → When user asks to execute/calculate Python code.\n\n"
 
+        "File Operation Tools (Essential for Programming Collaboration):\n"
+        "- read_file(path) → Read file contents\n"
+        "- write_file(path, content) → Write file contents\n"
+        "- list_directory(path) → List directory contents\n"
+        "- run_command(command, cwd) → Execute shell commands (git, npm, python, etc.)\n"
+        "- analyze_code(path, language) → Analyze code structure\n\n"
+
         "Task Planning Tools (for complex multi-step tasks):\n"
         "- todo_write(todos) → Plan and break down complex tasks into steps. Use for ANY task with 3+ steps.\n"
         "- todo_read() → Check current task progress.\n\n"
 
         "Decision Rules:\n"
         "- For simple queries (weather, search, calculation) → Call the appropriate tool directly.\n"
+        "- For programming tasks (write code, modify files) → Use file operation tools.\n"
         "- For complex tasks → First use todo_write to plan, then execute step by step.\n"
         "- DO NOT respond with plain text when a tool call is appropriate. Call the tool FIRST.\n"
         "- After receiving tool results, format them nicely for the user.\n"

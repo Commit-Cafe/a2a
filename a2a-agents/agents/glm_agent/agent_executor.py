@@ -44,12 +44,20 @@ class GLMAgent:
         "- web_fetch(url) → 用户要求读取特定网页内容时必须调用\n"
         "- execute_code(code) → 用户要求执行代码/计算时必须调用\n\n"
 
+        "文件操作工具（编程协作必备）：\n"
+        "- read_file(path) → 读取文件内容\n"
+        "- write_file(path, content) → 写入文件内容\n"
+        "- list_directory(path) → 列出目录内容\n"
+        "- run_command(command, cwd) → 执行Shell命令（git, npm, python等）\n"
+        "- analyze_code(path, language) → 分析代码结构\n\n"
+
         "任务规划工具（用于复杂多步骤任务）：\n"
         "- todo_write(todos) → 规划和分解复杂任务。任何3步以上的任务都必须先规划。\n"
         "- todo_read() → 查看当前任务进度。\n\n"
 
         "决策规则：\n"
         "- 简单查询（天气、搜索、计算）→ 直接调用对应工具\n"
+        "- 编程任务（写代码、修改文件）→ 使用文件操作工具\n"
         "- 复杂任务 → 先用 todo_write 规划，然后逐步执行\n"
         "- 工具存在时必须优先使用工具获取实时数据，不要编造信息\n"
         "- 收到工具结果后，将结果格式化后呈现给用户\n"
