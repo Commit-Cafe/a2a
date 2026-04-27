@@ -414,6 +414,8 @@ def collab():
         round_num = 0
         last_claude = ""
         last_glm = ""
+        claude_session = f"collab-c-{session_id}"
+        glm_session = f"collab-g-{session_id}"
 
         while round_num < max_rounds:
             if _is_aborted(req_id):
@@ -450,9 +452,11 @@ def collab():
 
             yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "running", "round": round_num + 1}, ensure_ascii=False) + "\n"
 
+            current_session = claude_session if is_claude_turn else glm_session
+
             # 流式输出
             full_response = ""
-            for chunk in _call_streaming_sync(current_agent, prompt, session_id):
+            for chunk in _call_streaming_sync(current_agent, prompt, current_session):
                 if chunk.startswith("[Error]"):
                     yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "error", "data": chunk}, ensure_ascii=False) + "\n"
                     return
