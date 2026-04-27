@@ -7,6 +7,7 @@ import math
 import random
 import re
 import os
+import shlex
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -118,59 +119,110 @@ BLOCKED_NETWORKS = [
 ]
 
 
+def _is_safe_url(url: str) -> bool:
+    """检查 URL 是否安全（防止 SSRF 攻击）"""
+    try:
+        from urllib.parse import urlparse
+        import socket
+
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+
+        if not hostname:
+            return False
+
+        # 检查黑名单主机名
+        if hostname.lower() in BLOCKED_HOSTS:
+            return False
+
+        # 检查内网域名后缀
+        if any(hostname.lower().endswith(s) for s in BLOCKED_SUFFIXES):
+            return False
+
+        # 解析 IP 地址
+        try:
+            addr_info = socket.getaddrinfo(hostname, None)
+            for family, _, _, _, sockaddr in addr_info:
+                try:
+                    ip = ipaddress.ip_address(sockaddr[0])
+
+                    # 检查是否在黑名单网络中
+                    for network in BLOCKED_NETWORKS:
+                        if ip in network:
+                            return False
+
+                    # 检查特殊 IP 类型
+                    if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local:
+                        return False
+                except ValueError:
+                    pass
+        except (socket.gaierror, ValueError):
+            return False
+
+        return True
+    except Exception:
+        return False
+
+
 async def web_fetch(url: str) -> str:
+    """抓取网页内容（带 SSRF 防护，禁用自动重定向）"""
     if not url or len(url) > 500:
         return "URL无效"
     if not re.match(r'^https?://', url):
         return "URL必须以 http:// 或 https:// 开头"
+
+    # 验证初始 URL
+    if not _is_safe_url(url):
+        return "禁止访问该地址"
+
     try:
-        from urllib.parse import urlparse
-        parsed = urlparse(url)
-        hostname = parsed.hostname
-        if hostname:
-            if hostname.lower() in BLOCKED_HOSTS:
-                return "禁止访问该地址"
-            if any(hostname.lower().endswith(s) for s in BLOCKED_SUFFIXES):
-                return "禁止访问内网域名"
-            import socket
-            try:
-                addr_info = socket.getaddrinfo(hostname, None)
-                for family, _, _, _, sockaddr in addr_info:
-                    try:
-                        ip = ipaddress.ip_address(sockaddr[0])
+        # 禁用自动重定向，手动处理每次跳转
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            current_url = url
+            redirect_count = 0
+            max_redirects = 5
 
-                        # 检查是否在黑名单网络中
-                        for network in BLOCKED_NETWORKS:
-                            if ip in network:
-                                return "禁止访问内网或私有地址"
+            while redirect_count < max_redirects:
+                r = await client.get(current_url, headers={"User-Agent": "A2A-Agent/1.0"})
 
-                        if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local:
-                            return "禁止访问内网或私有地址"
-                    except ValueError:
-                        pass
-            except (socket.gaierror, ValueError):
-                pass
-    except Exception:
-        pass
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            r = await client.get(url, headers={"User-Agent": "A2A-Agent/1.0"})
-            if r.status_code != 200:
-                return f"请求失败: HTTP {r.status_code}"
+                # 检查是否是重定向
+                if r.status_code in (301, 302, 303, 307, 308):
+                    redirect_url = r.headers.get("Location")
+                    if not redirect_url:
+                        return "重定向响应缺少 Location 头"
 
-            content_type = r.headers.get("content-type", "")
-            text = r.text
+                    # 处理相对 URL
+                    from urllib.parse import urljoin
+                    redirect_url = urljoin(current_url, redirect_url)
 
-            if len(text) > MAX_FETCH_CONTENT_LENGTH:
-                text = text[:MAX_FETCH_CONTENT_LENGTH] + "\n\n... [内容已截断]"
+                    # 验证重定向目标
+                    if not _is_safe_url(redirect_url):
+                        return f"重定向到不安全的地址: {redirect_url}"
 
-            if "html" in content_type:
-                text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL | re.IGNORECASE)
-                text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL | re.IGNORECASE)
-                text = re.sub(r'<[^>]+>', ' ', text)
-                text = re.sub(r'\s+', ' ', text).strip()
+                    current_url = redirect_url
+                    redirect_count += 1
+                    continue
 
-            return text[:MAX_FETCH_RETURN_LENGTH]
+                # 非重定向响应
+                if r.status_code != 200:
+                    return f"请求失败: HTTP {r.status_code}"
+
+                content_type = r.headers.get("content-type", "")
+                text = r.text
+
+                if len(text) > MAX_FETCH_CONTENT_LENGTH:
+                    text = text[:MAX_FETCH_CONTENT_LENGTH] + "\n\n... [内容已截断]"
+
+                if "html" in content_type:
+                    text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL | re.IGNORECASE)
+                    text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL | re.IGNORECASE)
+                    text = re.sub(r'<[^>]+>', ' ', text)
+                    text = re.sub(r'\s+', ' ', text).strip()
+
+                return text[:MAX_FETCH_RETURN_LENGTH]
+
+            return f"重定向次数过多（超过 {max_redirects} 次）"
+
     except httpx.TimeoutException:
         return f"请求超时: {url}"
     except httpx.RequestError as e:
@@ -362,13 +414,14 @@ async def web_search(query: str) -> str:
 #  原有工具: execute_code
 # ──────────────────────────────────────────────
 
+# 基础安全内置函数（不包含 print，print 在执行时动态注入）
 _SAFE_BUILTINS = {
     "abs": abs, "min": min, "max": max, "sum": sum, "len": len,
     "range": range, "round": round, "sorted": sorted, "enumerate": enumerate,
     "zip": zip, "map": map, "filter": filter, "all": all, "any": any,
     "int": int, "float": float, "str": str, "bool": bool, "list": list,
     "dict": dict, "set": set, "tuple": tuple, "reversed": reversed,
-    "print": print, "repr": repr,
+    "repr": repr,
     "math": math, "random": random, "json": json,
 }
 
@@ -412,6 +465,7 @@ def _validate_code_safety(code: str) -> str | None:
 
 
 async def execute_code(code: str) -> str:
+    """在安全沙箱中执行 Python 代码（线程安全，使用局部变量）"""
     if not code or len(code) > MAX_CODE_LENGTH:
         return f"代码为空或过长（最大 {MAX_CODE_LENGTH} 字符）"
 
@@ -420,16 +474,22 @@ async def execute_code(code: str) -> str:
         return f"⚠️ 安全检查未通过: {error}"
 
     try:
-        local_vars = {}
-        global_vars = {"__builtins__": _SAFE_BUILTINS}
-
+        # 使用局部变量避免竞态条件
         output_lines = []
 
         def _safe_print(*args, **kwargs):
+            """线程安全的 print 函数（闭包捕获局部 output_lines）"""
             if len(output_lines) < MAX_CODE_OUTPUT_LINES:
                 output_lines.append(" ".join(str(a) for a in args))
 
-        global_vars["__builtins__"]["print"] = _safe_print
+        local_vars = {}
+        # 创建包含 print 的安全内置函数字典
+        global_vars = {
+            "__builtins__": {
+                **_SAFE_BUILTINS,
+                "print": _safe_print  # 使用局部闭包
+            }
+        }
 
         loop = asyncio.get_event_loop()
         await asyncio.wait_for(
@@ -440,9 +500,14 @@ async def execute_code(code: str) -> str:
         parts = []
         if output_lines:
             parts.append("输出:\n" + "\n".join(output_lines))
+
+        # 限制变量输出数量，防止输出过多
+        var_count = 0
         for k, v in local_vars.items():
-            if not k.startswith("_"):
-                parts.append(f"{k} = {repr(v)}")
+            if not k.startswith("_") and var_count < 10:
+                parts.append(f"{k} = {repr(v)[:200]}")  # 限制每个变量的输出长度
+                var_count += 1
+
         if not parts:
             return "代码执行成功（无输出）"
         return "\n\n".join(parts)
@@ -457,22 +522,27 @@ async def execute_code(code: str) -> str:
 # ──────────────────────────────────────────────
 
 def _validate_path(path: str) -> tuple[bool, str]:
-    """验证路径是否在允许的工作空间内"""
+    """验证路径是否在允许的工作空间内（防止路径遍历攻击）"""
     try:
+        # 规范化路径，解析所有符号链接和相对路径
         abs_path = os.path.abspath(path)
-
-        # 检查路径遍历攻击
-        if ".." in path or path.startswith("/"):
-            return False, "禁止使用路径遍历（..）或绝对路径"
+        real_path = os.path.realpath(abs_path)
 
         # 检查是否在白名单工作空间内
         for workspace in ALLOWED_WORKSPACES:
-            if abs_path.startswith(workspace):
-                return True, abs_path
+            real_workspace = os.path.realpath(workspace)
+            # 使用 os.path.commonpath 确保路径真正在工作空间内
+            try:
+                common = os.path.commonpath([real_path, real_workspace])
+                if common == real_workspace:
+                    return True, real_path
+            except ValueError:
+                # 不同驱动器（Windows）或路径格式不兼容
+                continue
 
         return False, f"路径必须在允许的工作空间内: {', '.join(ALLOWED_WORKSPACES)}"
     except Exception as e:
-        return False, f"路径验证失败: {type(e).__name__}"
+        return False, f"路径验证失败: {type(e).__name__}: {e}"
 
 
 async def read_file(path: str) -> str:
@@ -601,7 +671,7 @@ def _validate_command(command: str) -> tuple[bool, str]:
 
 
 async def run_command(command: str, cwd: str = ".") -> str:
-    """执行 Shell 命令"""
+    """执行 Shell 命令（使用白名单和参数化执行防止命令注入）"""
     if not command or len(command) > 1000:
         return "命令无效或过长"
 
@@ -618,8 +688,15 @@ async def run_command(command: str, cwd: str = ".") -> str:
     abs_cwd = result
 
     try:
-        process = await asyncio.create_subprocess_shell(
-            command,
+        # 使用 shlex.split 安全拆分命令
+        try:
+            cmd_parts = shlex.split(command)
+        except ValueError as e:
+            return f"命令格式错误: {e}"
+
+        # 使用 create_subprocess_exec 而非 shell（防止命令注入）
+        process = await asyncio.create_subprocess_exec(
+            *cmd_parts,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=abs_cwd
@@ -650,6 +727,8 @@ async def run_command(command: str, cwd: str = ".") -> str:
             result_text += "（无输出）"
 
         return result_text
+    except FileNotFoundError:
+        return f"命令不存在: {cmd_parts[0] if cmd_parts else command}"
     except Exception as e:
         return f"执行命令失败: {type(e).__name__}: {e}"
 

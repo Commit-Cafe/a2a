@@ -32,15 +32,61 @@ MAX_MESSAGE_LENGTH = 10000
 MAX_TASK_LENGTH = 5000
 VALID_AGENTS = ("claude", "glm")
 
+# ──────────────────────────────────────────────
+#  启动验证与配置
+# ──────────────────────────────────────────────
+
+# 检查是否为 Mock 模式
+MOCK_MODE = os.getenv("MOCK_MODE", "false").lower() == "true"
+
 # 验证 API Keys
 claude_api_key = os.getenv("CLAUDE_API_KEY", "")
 glm_api_key = os.getenv("GLM_API_KEY", "")
 
-if not claude_api_key:
-    logger.warning("CLAUDE_API_KEY 未配置，Claude Agent 可能无法正常工作")
-if not glm_api_key:
-    logger.warning("GLM_API_KEY 未配置，GLM Agent 可能无法正常工作")
+def validate_api_keys():
+    """验证 API Keys 配置"""
+    errors = []
 
+    if not claude_api_key and not MOCK_MODE:
+        errors.append("CLAUDE_API_KEY 未配置")
+
+    if not glm_api_key and not MOCK_MODE:
+        errors.append("GLM_API_KEY 未配置")
+
+    if errors:
+        error_msg = "\n".join([f"  - {err}" for err in errors])
+        if MOCK_MODE:
+            logger.warning(f"Mock 模式已启用，跳过 API Key 验证")
+        else:
+            logger.error(f"启动失败：缺少必要的配置\n{error_msg}\n\n解决方案：")
+            logger.error("  1. 在 .env 文件中配置 API Keys")
+            logger.error("  2. 或设置环境变量 MOCK_MODE=true 启用 Mock 模式")
+            raise ValueError(f"缺少必要的配置：\n{error_msg}")
+
+    logger.info("✓ API Keys 验证通过")
+
+# 执行启动验证
+if not MOCK_MODE:
+    validate_api_keys()
+else:
+    logger.warning("⚠️  Mock 模式已启用，Agent 功能将受限")
+
+# 初始化 Agent Pool（使用 A2A 协议）
+agent_pool = AgentPool()
+agent_pool.register(
+    "claude",
+    f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}",
+    timeout=180.0,
+    max_retries=3
+)
+agent_pool.register(
+    "glm",
+    f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}",
+    timeout=180.0,
+    max_retries=3
+)
+
+# 保留直接实例化的 Agent（用于关闭时清理）
 claude_agent = ClaudeAgent(
     api_key=claude_api_key,
     base_url=os.getenv("CLAUDE_BASE_URL", "https://cc-vibe.com"),
@@ -55,84 +101,160 @@ glm_agent = GLMAgent(
 history_manager = HistoryManager(storage_dir="history")
 start_time = time.time()
 
-_loop = None
-_loop_thread = None
+# ──────────────────────────────────────────────
+#  线程安全的事件循环管理器
+# ──────────────────────────────────────────────
+
+class EventLoopManager:
+    """线程安全的事件循环管理器"""
+    def __init__(self):
+        self._loop = None
+        self._loop_thread = None
+        self._lock = threading.Lock()
+        self._shutdown = False
+
+    def get_loop(self):
+        """获取或创建事件循环（线程安全）"""
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("事件循环管理器已关闭")
+
+            if self._loop is None or self._loop.is_closed():
+                self._loop = asyncio.new_event_loop()
+                self._loop_thread = threading.Thread(
+                    target=self._loop.run_forever,
+                    daemon=False,  # 改为非守护线程，确保任务完成
+                    name="AsyncEventLoop"
+                )
+                self._loop_thread.start()
+
+            return self._loop
+
+    def run_async(self, coro, timeout=180):
+        """在事件循环中运行协程（线程安全）"""
+        loop = self.get_loop()
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return future.result(timeout=timeout)
+        except asyncio.TimeoutError:
+            future.cancel()
+            raise TimeoutError(f"异步操作超时（{timeout}秒）")
+        except Exception as e:
+            logger.error(f"异步操作失败: {type(e).__name__}: {e}")
+            raise
+
+    def shutdown(self, timeout=5):
+        """优雅关闭事件循环"""
+        with self._lock:
+            if self._shutdown:
+                return
+
+            self._shutdown = True
+
+            if self._loop and not self._loop.is_closed():
+                # 停止事件循环
+                self._loop.call_soon_threadsafe(self._loop.stop)
+
+                # 等待线程结束
+                if self._loop_thread and self._loop_thread.is_alive():
+                    self._loop_thread.join(timeout=timeout)
+
+                # 关闭循环
+                self._loop.close()
+                self._loop = None
+                self._loop_thread = None
+
+
+# 全局事件循环管理器
+_event_loop_manager = EventLoopManager()
 
 
 def _get_loop():
-    global _loop, _loop_thread
-    if _loop is None or _loop.is_closed():
-        _loop = asyncio.new_event_loop()
-        _loop_thread = threading.Thread(target=_loop.run_forever, daemon=True)
-        _loop_thread.start()
-    return _loop
+    """获取事件循环（向后兼容）"""
+    return _event_loop_manager.get_loop()
 
 
 def _run_async(coro, timeout=180):
-    loop = _get_loop()
-    future = asyncio.run_coroutine_threadsafe(coro, loop)
-    try:
-        return future.result(timeout=timeout)
-    except asyncio.TimeoutError:
-        future.cancel()
-        raise TimeoutError(f"异步操作超时（{timeout}秒）")
-    except Exception as e:
-        logger.error(f"异步操作失败: {type(e).__name__}: {e}")
-        raise
+    """运行异步协程（向后兼容）"""
+    return _event_loop_manager.run_async(coro, timeout)
 
 
-abort_events = {}
-_abort_timestamps = {}
-ABORT_EVENT_TTL = 600
+# ──────────────────────────────────────────────
+#  LRU 缓存实现（线程安全）
+# ──────────────────────────────────────────────
+
+from collections import OrderedDict
+
+class LRUCache:
+    """线程安全的 LRU 缓存，支持 TTL"""
+    def __init__(self, capacity: int, ttl: int):
+        self.cache = OrderedDict()
+        self.capacity = capacity
+        self.ttl = ttl
+        self.timestamps = {}
+        self.lock = threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            if key not in self.cache:
+                return None
+            # 检查是否过期
+            if time.time() - self.timestamps[key] > self.ttl:
+                del self.cache[key]
+                del self.timestamps[key]
+                return None
+            # 移到末尾（最近使用）
+            self.cache.move_to_end(key)
+            return self.cache[key]
+
+    def put(self, key, value):
+        with self.lock:
+            if key in self.cache:
+                self.cache.move_to_end(key)
+            self.cache[key] = value
+            self.timestamps[key] = time.time()
+            # 超过容量，删除最旧的
+            if len(self.cache) > self.capacity:
+                oldest = next(iter(self.cache))
+                del self.cache[oldest]
+                del self.timestamps[oldest]
+
+    def remove(self, key):
+        with self.lock:
+            self.cache.pop(key, None)
+            self.timestamps.pop(key, None)
 
 
-def _cleanup_abort_events():
-    now = time.time()
-    expired = [rid for rid, ts in _abort_timestamps.items() if now - ts > ABORT_EVENT_TTL]
-    for rid in expired:
-        abort_events.pop(rid, None)
-        _abort_timestamps.pop(rid, None)
+# 使用 LRU 缓存替代无限增长的字典
+abort_events = LRUCache(capacity=1000, ttl=600)
 
 
 def _register_abort(req_id):
     if req_id:
-        _cleanup_abort_events()
         evt = threading.Event()
-        abort_events[req_id] = evt
-        _abort_timestamps[req_id] = time.time()
+        abort_events.put(req_id, evt)
         return evt
     return None
 
 
 def _remove_abort(req_id):
-    abort_events.pop(req_id, None)
-    _abort_timestamps.pop(req_id, None)
-
-
-def _periodic_abort_cleanup():
-    while True:
-        time.sleep(300)
-        _cleanup_abort_events()
-
-
-_cleanup_thread = threading.Thread(target=_periodic_abort_cleanup, daemon=True)
-_cleanup_thread.start()
+    abort_events.remove(req_id)
 
 
 def _shutdown_loop():
     """优雅关闭事件循环和 HTTP 客户端"""
-    global _loop
-    if _loop and not _loop.is_closed():
-        _loop.call_soon_threadsafe(_loop.stop)
-        if _loop_thread:
-            _loop_thread.join(timeout=5)
-        _loop.close()
-    # 关闭 Agent HTTP 客户端
+    # 先关闭 HTTP 客户端（在循环关闭前）
     try:
-        _run_async(claude_agent.close())
-        _run_async(glm_agent.close())
+        _event_loop_manager.run_async(claude_agent.close(), timeout=5)
+        _event_loop_manager.run_async(glm_agent.close(), timeout=5)
     except Exception as e:
         logger.error(f"关闭 HTTP 客户端失败: {e}")
+
+    # 再关闭事件循环管理器
+    try:
+        _event_loop_manager.shutdown(timeout=5)
+    except Exception as e:
+        logger.error(f"关闭事件循环失败: {e}")
 
 
 atexit.register(_shutdown_loop)
@@ -183,7 +305,8 @@ def detect_intent(message, from_agent):
                     f"请从这句话中提取出需要 {target_name} 执行的具体任务内容。\n"
                     f"只返回任务内容本身，不要添加任何解释或前缀。"
                 )
-                task = _call_direct(from_agent, extract_prompt)
+                # 使用 A2A 协议调用
+                task = _run_async(_call_direct(from_agent, extract_prompt))
                 if task.startswith("[Error]"):
                     task = message
                 return {"type": "delegate", "from": from_agent, "target": target, "task": task, "original": message}
@@ -192,39 +315,63 @@ def detect_intent(message, from_agent):
 
 
 def _get_agent(name):
-    return claude_agent if name == "claude" else glm_agent
+    """获取 Agent Caller（使用 A2A 协议）"""
+    return agent_pool.get(name)
 
 
-def _call_direct(name, msg, session_id="system"):
-    agent = _get_agent(name)
+async def _call_direct(name, msg, session_id="system"):
+    """直接调用 Agent（使用 A2A 协议）"""
+    caller = agent_pool.get(name)
+    if not caller:
+        return f"[Error] Agent '{name}' not found"
+
     try:
-        return _run_async(agent.invoke(msg, session_id=session_id))
+        result = await caller.call(msg, streaming=False)
+        if result.success:
+            return result.content
+        else:
+            return f"[Error] {result.error}"
     except Exception as e:
-        return f"[Error] {e}"
+        logger.error(f"Agent call failed: {name}, error: {e}")
+        return f"[Error] {type(e).__name__}: {e}"
 
 
 async def _call_streaming(name, msg, session_id, on_chunk):
-    """流式调用 Agent"""
-    agent = _get_agent(name)
+    """流式调用 Agent（使用 A2A 协议）"""
+    caller = agent_pool.get(name)
+    if not caller:
+        return f"[Error] Agent '{name}' not found"
+
     try:
-        return await agent.invoke(msg, session_id=session_id, on_chunk=on_chunk)
+        result = await caller.call(msg, streaming=True, on_chunk=on_chunk)
+        if result.success:
+            return result.content
+        else:
+            return f"[Error] {result.error}"
     except Exception as e:
-        return f"[Error] {e}"
+        logger.error(f"Streaming call failed: {name}, error: {e}")
+        return f"[Error] {type(e).__name__}: {e}"
 
 
 def _call_streaming_sync(name, msg, session_id):
-    agent = _get_agent(name)
+    """同步流式调用 Agent（使用 A2A 协议）"""
+    caller = agent_pool.get(name)
+    if not caller:
+        yield f"[Error] Agent '{name}' not found"
+        return
+
     chunks = []
 
     def collect_chunk(chunk):
         chunks.append(chunk)
 
     try:
-        _run_async(agent.invoke(msg, session_id=session_id, on_chunk=collect_chunk))
+        _run_async(caller.call(msg, streaming=True, on_chunk=collect_chunk))
         for chunk in chunks:
             yield chunk
     except Exception as e:
-        yield f"[Error] {e}"
+        logger.error(f"Streaming sync call failed: {name}, error: {e}")
+        yield f"[Error] {type(e).__name__}: {e}"
 
 
 def _is_aborted(req_id):
