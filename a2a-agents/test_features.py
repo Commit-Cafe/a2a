@@ -8,8 +8,7 @@ import asyncio
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "agents"))
-import proto_compat  # noqa: F401
+from agents import proto_compat  # noqa: F401
 
 from utils import AgentCaller, AgentPool, HistoryManager
 

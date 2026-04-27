@@ -1,12 +1,12 @@
-import os
 import json
+import logging
 import re
 import asyncio
-import sys
+import os
 import traceback
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from tools import TOOL_MAP, get_claude_tools, build_reminder
+from agents.tools import TOOL_MAP, get_claude_tools, build_reminder
+from agents.session_manager import SessionManager
 
 import httpx
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -23,42 +23,12 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 
-MAX_HISTORY = 20
-MAX_SESSIONS = 500
-SESSION_TIMEOUT = 3600
-
-_history_store = {}
-_session_timestamps = {}
+_session = SessionManager.get_instance()
 _native_tools_cache = {}
 
+logger = logging.getLogger("claude-agent")
 
-def _cleanup_sessions():
-    import time as _time
-    now = _time.time()
-    expired = [sid for sid, ts in _session_timestamps.items() if now - ts > SESSION_TIMEOUT]
-    for sid in expired:
-        _history_store.pop(sid, None)
-        _session_timestamps.pop(sid, None)
-    while len(_history_store) > MAX_SESSIONS:
-        oldest = next(iter(_history_store))
-        _history_store.pop(oldest)
-        _session_timestamps.pop(oldest, None)
-
-
-def _get_history(session_id):
-    import time as _time
-    _cleanup_sessions()
-    _session_timestamps[session_id] = _time.time()
-    return _history_store.setdefault(session_id, [])
-
-
-def _add_history(session_id, role, content):
-    import time as _time
-    hist = _get_history(session_id)
-    hist.append({"role": role, "content": content})
-    if len(hist) > MAX_HISTORY * 2:
-        _history_store[session_id] = hist[-MAX_HISTORY * 2:]
-    _session_timestamps[session_id] = _time.time()
+_shared_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0))
 
 
 def _build_prompt_tools_description():
@@ -165,7 +135,7 @@ class ClaudeAgent:
             self._use_native_tools = _native_tools_cache[cache_key]
             return self._use_native_tools
 
-        print(f"[Claude] Detecting native tools support for {cache_key}...")
+        logger.info(f"Detecting native tools support for {cache_key}...")
         url = f"{self.base_url}/v1/messages"
         headers = {
             "x-api-key": self.api_key,
@@ -181,26 +151,25 @@ class ClaudeAgent:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                r = await client.post(url, headers=headers, json=payload)
-                if r.status_code == 200:
-                    data = r.json()
-                    has_tool_use = any(
-                        b.get("type") == "tool_use" for b in data.get("content", [])
-                    )
-                    stop_reason = data.get("stop_reason", "")
-                    if has_tool_use or stop_reason == "tool_use":
-                        self._use_native_tools = True
-                        print("[Claude] Native tools: SUPPORTED ✓")
-                    else:
-                        self._use_native_tools = False
-                        print(f"[Claude] Native tools: NOT SUPPORTED (stop_reason={stop_reason}, using prompt-based fallback)")
+            r = await _shared_client.post(url, headers=headers, json=payload)
+            if r.status_code == 200:
+                data = r.json()
+                has_tool_use = any(
+                    b.get("type") == "tool_use" for b in data.get("content", [])
+                )
+                stop_reason = data.get("stop_reason", "")
+                if has_tool_use or stop_reason == "tool_use":
+                    self._use_native_tools = True
+                    logger.info("Native tools: SUPPORTED")
                 else:
                     self._use_native_tools = False
-                    print(f"[Claude] Native tools: API returned {r.status_code}, using prompt-based fallback")
+                    logger.info(f"Native tools: NOT SUPPORTED (stop_reason={stop_reason}, using prompt-based fallback)")
+            else:
+                self._use_native_tools = False
+                logger.warning(f"Native tools: API returned {r.status_code}, using prompt-based fallback")
         except Exception as e:
             self._use_native_tools = False
-            print(f"[Claude] Native tools: detection failed ({e}), using prompt-based fallback")
+            logger.warning(f"Native tools: detection failed ({e}), using prompt-based fallback")
 
         _native_tools_cache[cache_key] = self._use_native_tools
         return self._use_native_tools
@@ -215,7 +184,7 @@ class ClaudeAgent:
             return await self._invoke_prompt_based(user_message, session_id, on_chunk)
 
     async def _invoke_native(self, user_message: str, session_id: str, on_chunk=None) -> str:
-        hist = _get_history(session_id)
+        hist = _session.get_history(session_id)
         messages = list(hist)
         messages.append({"role": "user", "content": user_message})
 
@@ -256,14 +225,14 @@ class ClaudeAgent:
                 messages.append({"role": "user", "content": reminder_content})
                 continue
             else:
-                _add_history(session_id, "user", user_message)
-                _add_history(session_id, "assistant", full_text)
+                _session.add_history(session_id, "user", user_message)
+                _session.add_history(session_id, "assistant", full_text)
                 return full_text
 
         return full_text if isinstance(full_text, str) else "Tool call limit reached."
 
     async def _invoke_prompt_based(self, user_message: str, session_id: str, on_chunk=None) -> str:
-        hist = _get_history(session_id)
+        hist = _session.get_history(session_id)
         messages = list(hist)
         messages.append({"role": "user", "content": user_message})
 
@@ -301,7 +270,7 @@ class ClaudeAgent:
                     for tc in tool_calls:
                         tool_name = tc.get("name", "")
                         tool_args = tc.get("arguments", {})
-                        print(f"[Claude Prompt Tool Call] {tool_name}({tool_args})")
+                        logger.debug(f"Prompt Tool Call: {tool_name}({tool_args})")
 
                         func = TOOL_MAP.get(tool_name)
                         if func:
@@ -320,30 +289,29 @@ class ClaudeAgent:
 
                     continue
                 else:
-                    _add_history(session_id, "user", user_message)
-                    _add_history(session_id, "assistant", full_text)
+                    _session.add_history(session_id, "user", user_message)
+                    _session.add_history(session_id, "assistant", full_text)
                     return full_text
             else:
-                _add_history(session_id, "user", user_message)
-                _add_history(session_id, "assistant", str(full_text))
+                _session.add_history(session_id, "user", user_message)
+                _session.add_history(session_id, "assistant", str(full_text))
                 return str(full_text)
 
         return full_text if isinstance(full_text, str) else "Tool call limit reached."
 
     async def _normal_call(self, url, headers, payload):
         payload_no_stream = {k: v for k, v in payload.items() if k != "stream"}
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            r = await client.post(url, headers=headers, json=payload_no_stream)
-            if r.status_code != 200:
-                error_detail = r.text[:500]
-                print(f"[Claude API Error] HTTP {r.status_code} - {error_detail}")
-                return {"error": f"Claude API 错误 (HTTP {r.status_code}): {error_detail}"}
+        r = await _shared_client.post(url, headers=headers, json=payload_no_stream)
+        if r.status_code != 200:
+            error_detail = r.text[:500]
+            logger.error(f"API Error: HTTP {r.status_code} - {error_detail}")
+            return {"error": f"Claude API 错误 (HTTP {r.status_code}): {error_detail}"}
 
-            data = r.json()
+        data = r.json()
 
         if "error" in data:
             err_msg = data["error"].get("message", str(data["error"])) if isinstance(data["error"], dict) else str(data["error"])
-            print(f"[Claude API Error] {err_msg}")
+            logger.error(f"API Error: {err_msg}")
             return {"error": f"Claude API 错误: {err_msg}"}
 
         stop_reason = data.get("stop_reason", "")
@@ -369,68 +337,67 @@ class ClaudeAgent:
         tool_calls = []
         tool_input_json = ""
 
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with _shared_client.stream("POST", url, headers=headers, json=payload) as resp:
             try:
-                async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                    if resp.status_code != 200:
-                        body = await resp.aread()
-                        error_detail = body.decode("utf-8", errors="replace")[:500]
-                        print(f"[Claude Stream Error] HTTP {resp.status_code} - {error_detail}")
-                        return {"error": f"Claude API 错误 (HTTP {resp.status_code}): {error_detail}"}
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    error_detail = body.decode("utf-8", errors="replace")[:500]
+                    logger.error(f"Stream Error: HTTP {resp.status_code} - {error_detail}")
+                    return {"error": f"Claude API 错误 (HTTP {resp.status_code}): {error_detail}"}
 
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data: "):
-                            continue
-                        raw = line[6:].strip()
-                        if raw == "[DONE]":
-                            break
-                        try:
-                            evt = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    raw = line[6:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
 
-                        evt_type = evt.get("type", "")
+                    evt_type = evt.get("type", "")
 
-                        if evt_type == "content_block_delta":
-                            delta = evt.get("delta", {})
-                            if delta.get("type") == "text_delta":
-                                chunk = delta.get("text", "")
-                                full_text += chunk
-                                on_chunk(chunk)
-                            elif delta.get("type") == "input_json_delta":
-                                tool_input_json += delta.get("partial_json", "")
+                    if evt_type == "content_block_delta":
+                        delta = evt.get("delta", {})
+                        if delta.get("type") == "text_delta":
+                            chunk = delta.get("text", "")
+                            full_text += chunk
+                            on_chunk(chunk)
+                        elif delta.get("type") == "input_json_delta":
+                            tool_input_json += delta.get("partial_json", "")
 
-                        elif evt_type == "content_block_start":
-                            cb = evt.get("content_block", {})
-                            if cb.get("type") == "tool_use":
-                                tool_calls.append({
-                                    "id": cb.get("id", ""),
-                                    "name": cb.get("name", ""),
-                                    "input": "",
-                                })
+                    elif evt_type == "content_block_start":
+                        cb = evt.get("content_block", {})
+                        if cb.get("type") == "tool_use":
+                            tool_calls.append({
+                                "id": cb.get("id", ""),
+                                "name": cb.get("name", ""),
+                                "input": "",
+                            })
 
-                        elif evt_type == "message_stop":
-                            msg = evt.get("message", evt)
-                            stop_reason = msg.get("stop_reason", "")
-                            if stop_reason == "tool_use" and tool_calls:
-                                for tc in tool_calls:
-                                    if tool_input_json:
-                                        try:
-                                            tc["input"] = json.loads(tool_input_json)
-                                        except json.JSONDecodeError:
-                                            tc["input"] = {}
-                                data = {
-                                    "stop_reason": "tool_use",
-                                    "content": [{"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["input"]} for tc in tool_calls],
-                                }
-                                return {"stop_reason": "tool_use", "raw_response": data, "messages": payload["messages"]}
+                    elif evt_type == "message_stop":
+                        msg = evt.get("message", evt)
+                        stop_reason = msg.get("stop_reason", "")
+                        if stop_reason == "tool_use" and tool_calls:
+                            for tc in tool_calls:
+                                if tool_input_json:
+                                    try:
+                                        tc["input"] = json.loads(tool_input_json)
+                                    except json.JSONDecodeError:
+                                        tc["input"] = {}
+                            data = {
+                                "stop_reason": "tool_use",
+                                "content": [{"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["input"]} for tc in tool_calls],
+                            }
+                            return {"stop_reason": "tool_use", "raw_response": data, "messages": payload["messages"]}
 
             except httpx.HTTPStatusError as e:
                 error_detail = e.response.text[:500] if hasattr(e.response, 'text') else str(e)
-                print(f"[Claude Stream Error] {error_detail}")
+                logger.error(f"Stream Error: {error_detail}")
                 return {"error": f"Claude API 错误: {error_detail}"}
             except Exception as e:
-                print(f"[Claude Stream Error] {type(e).__name__}: {e}")
+                logger.error(f"Stream Error: {type(e).__name__}: {e}")
                 return {"error": f"Claude 请求失败: {type(e).__name__}: {e}"}
 
         return full_text if full_text else "No response from Claude."
@@ -444,7 +411,7 @@ class ClaudeAgent:
             tool_input = block.get("input", {})
             tool_id = block.get("id", "")
 
-            print(f"[Claude Tool Call] {tool_name}({tool_input})")
+            logger.debug(f"Tool Call: {tool_name}({tool_input})")
 
             func = TOOL_MAP.get(tool_name)
             if func:

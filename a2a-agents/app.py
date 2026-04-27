@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import sys
 import json
@@ -7,8 +8,7 @@ import time
 import threading
 import uuid
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "agents"))
-import proto_compat
+from agents import proto_compat  # noqa: F401
 from agents.claude_agent.agent_executor import ClaudeAgent
 from agents.glm_agent.agent_executor import GLMAgent
 
@@ -16,6 +16,8 @@ from flask import Flask, request, jsonify, Response
 from dotenv import load_dotenv
 
 from utils import AgentCaller, AgentPool, HistoryManager
+
+logger = logging.getLogger("a2a-web")
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -33,9 +35,9 @@ claude_api_key = os.getenv("CLAUDE_API_KEY", "")
 glm_api_key = os.getenv("GLM_API_KEY", "")
 
 if not claude_api_key:
-    print("⚠️  警告: CLAUDE_API_KEY 未配置，Claude Agent 可能无法正常工作")
+    logger.warning("CLAUDE_API_KEY 未配置，Claude Agent 可能无法正常工作")
 if not glm_api_key:
-    print("⚠️  警告: GLM_API_KEY 未配置，GLM Agent 可能无法正常工作")
+    logger.warning("GLM_API_KEY 未配置，GLM Agent 可能无法正常工作")
 
 claude_agent = ClaudeAgent(
     api_key=claude_api_key,
@@ -71,6 +73,53 @@ def _run_async(coro):
 
 
 abort_events = {}
+_abort_timestamps = {}
+ABORT_EVENT_TTL = 600
+
+
+def _cleanup_abort_events():
+    now = time.time()
+    expired = [rid for rid, ts in _abort_timestamps.items() if now - ts > ABORT_EVENT_TTL]
+    for rid in expired:
+        abort_events.pop(rid, None)
+        _abort_timestamps.pop(rid, None)
+
+
+def _register_abort(req_id):
+    if req_id:
+        _cleanup_abort_events()
+        evt = threading.Event()
+        abort_events[req_id] = evt
+        _abort_timestamps[req_id] = time.time()
+        return evt
+    return None
+
+
+def _remove_abort(req_id):
+    abort_events.pop(req_id, None)
+    _abort_timestamps.pop(req_id, None)
+
+
+def _periodic_abort_cleanup():
+    while True:
+        time.sleep(300)
+        _cleanup_abort_events()
+
+
+_cleanup_thread = threading.Thread(target=_periodic_abort_cleanup, daemon=True)
+_cleanup_thread.start()
+
+
+def _is_similar(text1, text2, threshold=0.8):
+    if not text1 or not text2:
+        return False
+    min_len = min(len(text1), len(text2))
+    max_len = max(len(text1), len(text2))
+    if min_len == 0:
+        return False
+    match_count = sum(1 for a, b in zip(text1, text2) if a == b)
+    ratio = match_count / max_len
+    return ratio > threshold
 
 _VERB = r"(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成|回答|解释|翻译|总结|对比|评估|规划|设计|优化|测试|检查|审阅|给出|列出|推荐|描述|说明)"
 
@@ -139,7 +188,6 @@ async def _call_streaming(name, msg, session_id, on_chunk):
 
 
 def _call_streaming_sync(name, msg, session_id):
-    """同步流式调用 Agent，用于生成器函数中"""
     agent = _get_agent(name)
     chunks = []
 
@@ -147,16 +195,9 @@ def _call_streaming_sync(name, msg, session_id):
         chunks.append(chunk)
 
     try:
-        # 使用同步方式调用，收集所有 chunks
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        result = loop.run_until_complete(agent.invoke(msg, session_id=session_id, on_chunk=collect_chunk))
-        loop.close()
-
-        # 逐个 yield chunks
+        _run_async(agent.invoke(msg, session_id=session_id, on_chunk=collect_chunk))
         for chunk in chunks:
             yield chunk
-
     except Exception as e:
         yield f"[Error] {e}"
 
@@ -230,8 +271,7 @@ def chat():
     if intent["type"] == "collab":
         return jsonify({"intent": "collab", "task": intent["task"]})
 
-    if req_id:
-        abort_events[req_id] = threading.Event()
+    _register_abort(req_id)
 
     def generate():
         a = _get_agent(agent)
@@ -259,7 +299,7 @@ def chat():
 
         while not done_flag.is_set() or q:
             if _is_aborted(req_id):
-                abort_events.pop(req_id, None)
+                _remove_abort(req_id)
                 yield json.dumps({"type": "aborted"}, ensure_ascii=False) + "\n"
                 return
 
@@ -273,7 +313,7 @@ def chat():
                 time.sleep(0.02)
 
         yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
-        abort_events.pop(req_id, None)
+        _remove_abort(req_id)
 
     return Response(generate(), mimetype="text/event-stream")
 
@@ -297,8 +337,7 @@ def delegate():
     if len(task) > MAX_TASK_LENGTH:
         return jsonify({"error": f"task too long (max {MAX_TASK_LENGTH} chars)"}), 400
 
-    if req_id:
-        abort_events[req_id] = threading.Event()
+    _register_abort(req_id)
 
     def generate():
         target_name = "GLM-5.1" if target_agent == "glm" else "Claude"
@@ -312,7 +351,7 @@ def delegate():
 
         if _is_aborted(req_id):
             yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-            abort_events.pop(req_id, None)
+            _remove_abort(req_id)
             return
 
         yield json.dumps({"step": "analyze", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
@@ -324,7 +363,7 @@ def delegate():
 
         if _is_aborted(req_id):
             yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-            abort_events.pop(req_id, None)
+            _remove_abort(req_id)
             return
 
         m = re.search(r'【委派任务】(.+)', c_resp, re.DOTALL)
@@ -339,7 +378,7 @@ def delegate():
 
         if _is_aborted(req_id):
             yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-            abort_events.pop(req_id, None)
+            _remove_abort(req_id)
             return
 
         yield json.dumps({"step": "summary", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
@@ -349,7 +388,7 @@ def delegate():
             return
         yield json.dumps({"step": "summary", "agent": from_agent, "status": "done", "data": summary}, ensure_ascii=False) + "\n"
 
-        abort_events.pop(req_id, None)
+        _remove_abort(req_id)
 
     return Response(generate(), mimetype="text/event-stream")
 
@@ -369,8 +408,7 @@ def collab():
     if len(topic) > MAX_MESSAGE_LENGTH:
         return jsonify({"error": f"topic too long (max {MAX_MESSAGE_LENGTH} chars)"}), 400
 
-    if req_id:
-        abort_events[req_id] = threading.Event()
+    _register_abort(req_id)
 
     def generate():
         round_num = 0
@@ -380,7 +418,7 @@ def collab():
         while round_num < max_rounds:
             if _is_aborted(req_id):
                 yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-                abort_events.pop(req_id, None)
+                _remove_abort(req_id)
                 return
 
             is_claude_turn = (round_num % 2 == 0)
@@ -435,13 +473,20 @@ def collab():
 
             if should_end:
                 yield json.dumps({"step": "completed", "reason": "agents agree discussion is sufficient"}, ensure_ascii=False) + "\n"
-                abort_events.pop(req_id, None)
+                _remove_abort(req_id)
                 return
+
+            if round_num >= 3:
+                prev = last_claude if is_claude_turn else last_glm
+                if prev and _is_similar(clean_resp, prev):
+                    yield json.dumps({"step": "completed", "reason": "观点已趋同，讨论结束"}, ensure_ascii=False) + "\n"
+                    _remove_abort(req_id)
+                    return
 
             round_num += 1
 
         yield json.dumps({"step": "completed", "reason": f"reached max rounds ({max_rounds})"}, ensure_ascii=False) + "\n"
-        abort_events.pop(req_id, None)
+        _remove_abort(req_id)
 
     return Response(generate(), mimetype="text/event-stream")
 
@@ -453,10 +498,11 @@ def history():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
     web_port = int(os.getenv("WEB_UI_PORT", "7860"))
-    print("=" * 50)
-    print("  A2A Multi-Agent System (Flask)")
-    print(f"  http://127.0.0.1:{web_port}")
-    print("=" * 50)
+    logger.info("=" * 50)
+    logger.info("  A2A Multi-Agent System (Flask)")
+    logger.info(f"  http://127.0.0.1:{web_port}")
+    logger.info("=" * 50)
     _get_loop()
     app.run(host="0.0.0.0", port=web_port, debug=False)

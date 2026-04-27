@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import ipaddress
 import json
 import operator
 import math
@@ -57,11 +58,40 @@ async def todo_read(session_id: str = "default") -> str:
 #  P2: web_fetch - 网页抓取
 # ──────────────────────────────────────────────
 
+BLOCKED_HOSTS = {
+    "localhost", "127.0.0.1", "0.0.0.0",
+    "169.254.169.254",
+    "metadata.google.internal",
+}
+
+BLOCKED_SUFFIXES = (".local", ".internal", ".intranet")
+
+
 async def web_fetch(url: str) -> str:
     if not url or len(url) > 500:
         return "URL无效"
     if not re.match(r'^https?://', url):
         return "URL必须以 http:// 或 https:// 开头"
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        if hostname:
+            if hostname.lower() in BLOCKED_HOSTS:
+                return "禁止访问该地址"
+            if any(hostname.lower().endswith(s) for s in BLOCKED_SUFFIXES):
+                return "禁止访问内网域名"
+            import socket
+            try:
+                addr_info = socket.getaddrinfo(hostname, None)
+                if addr_info:
+                    addr = ipaddress.ip_address(addr_info[0][4][0])
+                    if addr.is_private or addr.is_loopback or addr.is_reserved:
+                        return "禁止访问内网或私有地址"
+            except (socket.gaierror, ValueError):
+                pass
+    except Exception:
+        pass
     try:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             r = await client.get(url, headers={"User-Agent": "A2A-Agent/1.0"})

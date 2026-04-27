@@ -2,8 +2,7 @@ import sys
 import os
 import asyncio
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "agents"))
-import proto_compat
+from agents import proto_compat  # noqa: F401
 
 import httpx
 from dotenv import load_dotenv

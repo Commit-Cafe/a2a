@@ -1,11 +1,11 @@
-import os
 import json
+import logging
 import asyncio
-import sys
+import os
 import traceback
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from tools import TOOL_MAP, get_openai_tools, build_reminder
+from agents.tools import TOOL_MAP, get_openai_tools, build_reminder
+from agents.session_manager import SessionManager
 
 import httpx
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -22,41 +22,11 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 
-MAX_HISTORY = 20
-MAX_SESSIONS = 500
-SESSION_TIMEOUT = 3600
+_session = SessionManager.get_instance()
 
-_history_store = {}
-_session_timestamps = {}
+logger = logging.getLogger("glm-agent")
 
-
-def _cleanup_sessions():
-    import time as _time
-    now = _time.time()
-    expired = [sid for sid, ts in _session_timestamps.items() if now - ts > SESSION_TIMEOUT]
-    for sid in expired:
-        _history_store.pop(sid, None)
-        _session_timestamps.pop(sid, None)
-    while len(_history_store) > MAX_SESSIONS:
-        oldest = next(iter(_history_store))
-        _history_store.pop(oldest)
-        _session_timestamps.pop(oldest, None)
-
-
-def _get_history(session_id):
-    import time as _time
-    _cleanup_sessions()
-    _session_timestamps[session_id] = _time.time()
-    return _history_store.setdefault(session_id, [])
-
-
-def _add_history(session_id, role, content):
-    import time as _time
-    hist = _get_history(session_id)
-    hist.append({"role": role, "content": content})
-    if len(hist) > MAX_HISTORY * 2:
-        _history_store[session_id] = hist[-MAX_HISTORY * 2:]
-    _session_timestamps[session_id] = _time.time()
+_shared_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0))
 
 
 class GLMAgent:
@@ -94,7 +64,7 @@ class GLMAgent:
         self.model = model
 
     async def invoke(self, user_message: str, session_id: str = "default", on_chunk=None) -> str:
-        hist = _get_history(session_id)
+        hist = _session.get_history(session_id)
         messages = [{"role": "system", "content": self.SYSTEM_PROMPT}]
         messages.extend(hist)
         messages.append({"role": "user", "content": user_message})
@@ -138,27 +108,26 @@ class GLMAgent:
                 messages.append({"role": "system", "content": reminder})
                 continue
             else:
-                _add_history(session_id, "user", user_message)
-                _add_history(session_id, "assistant", result)
+                _session.add_history(session_id, "user", user_message)
+                _session.add_history(session_id, "assistant", result)
                 if on_chunk:
-                    print(f"[GLM] Returning final result (len={len(result)}), streamed={True}")
+                    logger.debug(f"Returning final result (len={len(result)}), streamed={True}")
                 return result
 
         return result if isinstance(result, str) else "Tool call limit reached."
 
     async def _normal_call(self, url, headers, payload):
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            r = await client.post(url, headers=headers, json=payload)
-            if r.status_code != 200:
-                error_detail = r.text[:500]
-                print(f"[GLM API Error] HTTP {r.status_code} - {error_detail}")
-                return {"error": f"GLM API 错误 (HTTP {r.status_code}): {error_detail}"}
+        r = await _shared_client.post(url, headers=headers, json=payload)
+        if r.status_code != 200:
+            error_detail = r.text[:500]
+            logger.error(f"API Error: HTTP {r.status_code} - {error_detail}")
+            return {"error": f"GLM API 错误 (HTTP {r.status_code}): {error_detail}"}
 
-            data = r.json()
+        data = r.json()
 
         if "error" in data:
             err_msg = data["error"].get("message", str(data["error"])) if isinstance(data["error"], dict) else str(data["error"])
-            print(f"[GLM API Error] {err_msg}")
+            logger.error(f"API Error: {err_msg}")
             return {"error": f"GLM API 错误: {err_msg}"}
 
         choices = data.get("choices", [])
@@ -184,65 +153,64 @@ class GLMAgent:
         full_text = ""
         tool_calls_map = {}
 
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with _shared_client.stream("POST", url, headers=headers, json=payload) as resp:
             try:
-                async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                    if resp.status_code != 200:
-                        body = await resp.aread()
-                        error_detail = body.decode("utf-8", errors="replace")[:500]
-                        print(f"[GLM Stream Error] HTTP {resp.status_code} - {error_detail}")
-                        return {"error": f"GLM API 错误 (HTTP {resp.status_code}): {error_detail}"}
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    error_detail = body.decode("utf-8", errors="replace")[:500]
+                    logger.error(f"Stream Error: HTTP {resp.status_code} - {error_detail}")
+                    return {"error": f"GLM API 错误 (HTTP {resp.status_code}): {error_detail}"}
 
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data: "):
-                            continue
-                        raw = line[6:].strip()
-                        if raw == "[DONE]":
-                            break
-                        try:
-                            evt = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    raw = line[6:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
 
-                        choices = evt.get("choices", [])
-                        if not choices:
-                            continue
+                    choices = evt.get("choices", [])
+                    if not choices:
+                        continue
 
-                        delta = choices[0].get("delta", {})
-                        finish_reason = choices[0].get("finish_reason", "")
+                    delta = choices[0].get("delta", {})
+                    finish_reason = choices[0].get("finish_reason", "")
 
-                        reasoning = delta.get("reasoning_content", "")
-                        if reasoning:
-                            pass
+                    reasoning = delta.get("reasoning_content", "")
+                    if reasoning:
+                        pass
 
-                        content = delta.get("content", "")
-                        if content:
-                            full_text += content
-                            on_chunk(content)
+                    content = delta.get("content", "")
+                    if content:
+                        full_text += content
+                        on_chunk(content)
 
-                        tc_list = delta.get("tool_calls", [])
-                        for tc in tc_list:
-                            idx = tc.get("index", 0)
-                            if idx not in tool_calls_map:
-                                tool_calls_map[idx] = {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}}
-                            func = tc.get("function", {})
-                            if func.get("name"):
-                                tool_calls_map[idx]["function"]["name"] = func["name"]
-                            if func.get("arguments"):
-                                tool_calls_map[idx]["function"]["arguments"] += func["arguments"]
+                    tc_list = delta.get("tool_calls", [])
+                    for tc in tc_list:
+                        idx = tc.get("index", 0)
+                        if idx not in tool_calls_map:
+                            tool_calls_map[idx] = {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}}
+                        func = tc.get("function", {})
+                        if func.get("name"):
+                            tool_calls_map[idx]["function"]["name"] = func["name"]
+                        if func.get("arguments"):
+                            tool_calls_map[idx]["function"]["arguments"] += func["arguments"]
 
-                        if finish_reason == "tool_calls" and tool_calls_map:
-                            tcs = [tool_calls_map[k] for k in sorted(tool_calls_map.keys())]
-                            for tc in tcs:
-                                if "type" not in tc:
-                                    tc["type"] = "function"
-                            return {"tool_calls": tcs, "assistant_msg": {"role": "assistant", "content": None, "tool_calls": tcs}}
+                    if finish_reason == "tool_calls" and tool_calls_map:
+                        tcs = [tool_calls_map[k] for k in sorted(tool_calls_map.keys())]
+                        for tc in tcs:
+                            if "type" not in tc:
+                                tc["type"] = "function"
+                        return {"tool_calls": tcs, "assistant_msg": {"role": "assistant", "content": None, "tool_calls": tcs}}
             except httpx.HTTPStatusError as e:
                 error_detail = e.response.text[:500] if hasattr(e.response, 'text') else str(e)
-                print(f"[GLM Stream Error] {error_detail}")
+                logger.error(f"Stream Error: {error_detail}")
                 return {"error": f"GLM API 错误: {error_detail}"}
             except Exception as e:
-                print(f"[GLM Stream Error] {type(e).__name__}: {e}")
+                logger.error(f"Stream Error: {type(e).__name__}: {e}")
                 return {"error": f"GLM 请求失败: {type(e).__name__}: {e}"}
 
         return full_text if full_text else "No response from GLM."
@@ -257,7 +225,7 @@ class GLMAgent:
             except json.JSONDecodeError:
                 args = {}
 
-            print(f"[GLM Tool Call] {tool_name}({args})")
+            logger.debug(f"Tool Call: {tool_name}({args})")
 
             tool_func = TOOL_MAP.get(tool_name)
             if tool_func:

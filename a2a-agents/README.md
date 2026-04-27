@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-2.1-blue)
+![Version](https://img.shields.io/badge/version-0.2.3-blue)
 ![Python](https://img.shields.io/badge/python-3.12-green)
 ![License](https://img.shields.io/badge/license-MIT-orange)
 
@@ -262,6 +262,33 @@ curl http://127.0.0.1:7860/health
 ---
 
 ## 🔄 更新日志
+
+### v0.2.3 (2026-04-27)
+
+**架构优化：**
+- ✅ 新增 `agents/session_manager.py` 公共会话管理模块（单例模式 + 线程安全）
+- ✅ 消除 Claude/GLM Agent 间重复的会话管理代码
+- ✅ `_cleanup()` 方法锁内聚化，独立线程安全
+
+**安全加固：**
+- ✅ `web_fetch` SSRF 防护增强：新增 `BLOCKED_HOSTS` 黑名单（localhost/AWS metadata/GCP metadata）
+- ✅ `web_fetch` 新增内网域名后缀检查（.local/.internal/.intranet）
+- ✅ 私有 IP/回环地址/保留地址检测
+
+**性能优化：**
+- ✅ HTTP 连接池复用：`httpx.AsyncClient` 改为模块级共享实例，避免每次请求创建新连接
+- ✅ `abort_events` 内存泄漏修复：新增 TTL（600s）自动清理 + 每 5 分钟定期清理线程
+
+**代码质量：**
+- ✅ 全项目 `print` 替换为 `logging` 模块（25+ 处），支持日志级别和结构化输出
+- ✅ 统一事件循环：`_call_streaming_sync` 改用 `_run_async()`，消除多事件循环混乱
+- ✅ `sys.path.insert` 全部清理（6 个文件），改用标准 Python 包导入
+
+**用户体验：**
+- ✅ 协作讨论相似度提前终止：≥3 轮后自动检测观点趋同（>80% 相似度），避免无效轮次
+
+**文档：**
+- ✅ 新增《项目设计架构文档 v2.0》，完整覆盖协议规范 + 应用架构 + 优化建议
 
 ### v2.1 (2026-04-24)
 
