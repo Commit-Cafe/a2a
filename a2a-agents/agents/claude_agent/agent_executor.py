@@ -8,6 +8,7 @@ import traceback
 from agents.tools import TOOL_MAP, get_claude_tools, build_reminder
 from agents.session_manager import SessionManager
 from agents.skill_loader import get_skill_loader
+from agents.error_handling import Result, Error, ErrorCode, handle_api_error, handle_exception
 
 import httpx
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -330,16 +331,18 @@ class ClaudeAgent:
         payload_no_stream = {k: v for k, v in payload.items() if k != "stream"}
         r = await _shared_client.post(url, headers=headers, json=payload_no_stream)
         if r.status_code != 200:
-            error_detail = r.text[:500]
-            logger.error(f"API Error: HTTP {r.status_code} - {error_detail}")
-            return {"error": f"Claude API 错误 (HTTP {r.status_code}): {error_detail}"}
+            try:
+                response_data = r.json()
+            except:
+                response_data = {"message": r.text[:500]}
+            error = handle_api_error(r.status_code, response_data, "Claude API")
+            return Result.err(error).to_dict()
 
         data = r.json()
 
         if "error" in data:
-            err_msg = data["error"].get("message", str(data["error"])) if isinstance(data["error"], dict) else str(data["error"])
-            logger.error(f"API Error: {err_msg}")
-            return {"error": f"Claude API 错误: {err_msg}"}
+            error = handle_api_error(r.status_code, data, "Claude API")
+            return Result.err(error).to_dict()
 
         stop_reason = data.get("stop_reason", "")
 
@@ -369,8 +372,12 @@ class ClaudeAgent:
                 if resp.status_code != 200:
                     body = await resp.aread()
                     error_detail = body.decode("utf-8", errors="replace")[:500]
-                    logger.error(f"Stream Error: HTTP {resp.status_code} - {error_detail}")
-                    return {"error": f"Claude API 错误 (HTTP {resp.status_code}): {error_detail}"}
+                    try:
+                        response_data = json.loads(error_detail)
+                    except:
+                        response_data = {"message": error_detail}
+                    error = handle_api_error(resp.status_code, response_data, "Claude API")
+                    return Result.err(error).to_dict()
 
                 async for line in resp.aiter_lines():
                     if not line.startswith("data: "):
@@ -421,11 +428,15 @@ class ClaudeAgent:
 
             except httpx.HTTPStatusError as e:
                 error_detail = e.response.text[:500] if hasattr(e.response, 'text') else str(e)
-                logger.error(f"Stream Error: {error_detail}")
-                return {"error": f"Claude API 错误: {error_detail}"}
+                error = Error(
+                    code=ErrorCode.API_ERROR,
+                    message=f"Claude API 错误: {error_detail}",
+                    details={"exception_type": "HTTPStatusError"}
+                )
+                return Result.err(error).to_dict()
             except Exception as e:
-                logger.error(f"Stream Error: {type(e).__name__}: {e}")
-                return {"error": f"Claude 请求失败: {type(e).__name__}: {e}"}
+                error = handle_exception(e, "Claude 流式请求失败")
+                return Result.err(error).to_dict()
 
         return full_text if full_text else "No response from Claude."
 

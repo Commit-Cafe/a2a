@@ -12,6 +12,7 @@ import atexit
 from agents import proto_compat  # noqa: F401
 from agents.claude_agent.agent_executor import ClaudeAgent
 from agents.glm_agent.agent_executor import GLMAgent
+from config import config
 
 from flask import Flask, request, jsonify, Response
 from dotenv import load_dotenv
@@ -36,38 +37,15 @@ VALID_AGENTS = ("claude", "glm")
 #  启动验证与配置
 # ──────────────────────────────────────────────
 
-# 检查是否为 Mock 模式
-MOCK_MODE = os.getenv("MOCK_MODE", "false").lower() == "true"
-
-# 验证 API Keys
-claude_api_key = os.getenv("CLAUDE_API_KEY", "")
-glm_api_key = os.getenv("GLM_API_KEY", "")
-
-def validate_api_keys():
-    """验证 API Keys 配置"""
-    errors = []
-
-    if not claude_api_key and not MOCK_MODE:
-        errors.append("CLAUDE_API_KEY 未配置")
-
-    if not glm_api_key and not MOCK_MODE:
-        errors.append("GLM_API_KEY 未配置")
-
-    if errors:
-        error_msg = "\n".join([f"  - {err}" for err in errors])
-        if MOCK_MODE:
-            logger.warning(f"Mock 模式已启用，跳过 API Key 验证")
-        else:
-            logger.error(f"启动失败：缺少必要的配置\n{error_msg}\n\n解决方案：")
-            logger.error("  1. 在 .env 文件中配置 API Keys")
-            logger.error("  2. 或设置环境变量 MOCK_MODE=true 启用 Mock 模式")
-            raise ValueError(f"缺少必要的配置：\n{error_msg}")
-
-    logger.info("✓ API Keys 验证通过")
-
 # 执行启动验证
-if not MOCK_MODE:
-    validate_api_keys()
+if not config.MOCK_MODE:
+    is_valid, error_msg = config.validate_api_keys()
+    if not is_valid:
+        logger.error(f"启动失败：{error_msg}\n\n解决方案：")
+        logger.error("  1. 在 .env 文件中配置 API Keys")
+        logger.error("  2. 或设置环境变量 MOCK_MODE=true 启用 Mock 模式")
+        sys.exit(1)
+    logger.info("✓ API Keys 验证通过")
 else:
     logger.warning("⚠️  Mock 模式已启用，Agent 功能将受限")
 
@@ -76,24 +54,24 @@ agent_pool = AgentPool()
 agent_pool.register(
     "claude",
     f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}",
-    timeout=180.0,
+    timeout=config.API_TIMEOUT,
     max_retries=3
 )
 agent_pool.register(
     "glm",
     f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}",
-    timeout=180.0,
+    timeout=config.API_TIMEOUT,
     max_retries=3
 )
 
 # 保留直接实例化的 Agent（用于关闭时清理）
 claude_agent = ClaudeAgent(
-    api_key=claude_api_key,
+    api_key=config.ANTHROPIC_API_KEY or "",
     base_url=os.getenv("CLAUDE_BASE_URL", "https://cc-vibe.com"),
     model=os.getenv("CLAUDE_MODEL", "claude-opus-4-6"),
 )
 glm_agent = GLMAgent(
-    api_key=glm_api_key,
+    api_key=config.GLM_API_KEY or "",
     base_url=os.getenv("GLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
     model=os.getenv("GLM_MODEL", "glm-5.1"),
 )
@@ -130,8 +108,10 @@ class EventLoopManager:
 
             return self._loop
 
-    def run_async(self, coro, timeout=180):
+    def run_async(self, coro, timeout=None):
         """在事件循环中运行协程（线程安全）"""
+        if timeout is None:
+            timeout = config.API_TIMEOUT
         loop = self.get_loop()
         future = asyncio.run_coroutine_threadsafe(coro, loop)
         try:
@@ -143,8 +123,10 @@ class EventLoopManager:
             logger.error(f"异步操作失败: {type(e).__name__}: {e}")
             raise
 
-    def shutdown(self, timeout=5):
+    def shutdown(self, timeout=None):
         """优雅关闭事件循环"""
+        if timeout is None:
+            timeout = config.SHUTDOWN_TIMEOUT
         with self._lock:
             if self._shutdown:
                 return
@@ -174,8 +156,10 @@ def _get_loop():
     return _event_loop_manager.get_loop()
 
 
-def _run_async(coro, timeout=180):
+def _run_async(coro, timeout=None):
     """运行异步协程（向后兼容）"""
+    if timeout is None:
+        timeout = config.API_TIMEOUT
     return _event_loop_manager.run_async(coro, timeout)
 
 
@@ -187,10 +171,10 @@ from collections import OrderedDict
 
 class LRUCache:
     """线程安全的 LRU 缓存，支持 TTL"""
-    def __init__(self, capacity: int, ttl: int):
+    def __init__(self, capacity: int = None, ttl: int = None):
         self.cache = OrderedDict()
-        self.capacity = capacity
-        self.ttl = ttl
+        self.capacity = capacity or config.MAX_SESSIONS
+        self.ttl = ttl or config.SESSION_TIMEOUT
         self.timestamps = {}
         self.lock = threading.Lock()
 
@@ -226,7 +210,7 @@ class LRUCache:
 
 
 # 使用 LRU 缓存替代无限增长的字典
-abort_events = LRUCache(capacity=1000, ttl=600)
+abort_events = LRUCache()  # 使用 config.MAX_SESSIONS 和 config.SESSION_TIMEOUT
 
 
 def _register_abort(req_id):
@@ -245,14 +229,14 @@ def _shutdown_loop():
     """优雅关闭事件循环和 HTTP 客户端"""
     # 先关闭 HTTP 客户端（在循环关闭前）
     try:
-        _event_loop_manager.run_async(claude_agent.close(), timeout=5)
-        _event_loop_manager.run_async(glm_agent.close(), timeout=5)
+        _event_loop_manager.run_async(claude_agent.close(), timeout=config.SHUTDOWN_TIMEOUT)
+        _event_loop_manager.run_async(glm_agent.close(), timeout=config.SHUTDOWN_TIMEOUT)
     except Exception as e:
         logger.error(f"关闭 HTTP 客户端失败: {e}")
 
     # 再关闭事件循环管理器
     try:
-        _event_loop_manager.shutdown(timeout=5)
+        _event_loop_manager.shutdown(timeout=config.SHUTDOWN_TIMEOUT)
     except Exception as e:
         logger.error(f"关闭事件循环失败: {e}")
 

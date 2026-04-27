@@ -6,6 +6,7 @@ import traceback
 
 from agents.tools import TOOL_MAP, get_openai_tools, build_reminder
 from agents.session_manager import SessionManager
+from agents.error_handling import Result, Error, ErrorCode, handle_api_error, handle_exception
 
 import httpx
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -133,16 +134,18 @@ class GLMAgent:
     async def _normal_call(self, url, headers, payload):
         r = await _shared_client.post(url, headers=headers, json=payload)
         if r.status_code != 200:
-            error_detail = r.text[:500]
-            logger.error(f"API Error: HTTP {r.status_code} - {error_detail}")
-            return {"error": f"GLM API 错误 (HTTP {r.status_code}): {error_detail}"}
+            try:
+                response_data = r.json()
+            except:
+                response_data = {"message": r.text[:500]}
+            error = handle_api_error(r.status_code, response_data, "GLM API")
+            return {"error": error.message}
 
         data = r.json()
 
         if "error" in data:
-            err_msg = data["error"].get("message", str(data["error"])) if isinstance(data["error"], dict) else str(data["error"])
-            logger.error(f"API Error: {err_msg}")
-            return {"error": f"GLM API 错误: {err_msg}"}
+            error = handle_api_error(r.status_code, data, "GLM API")
+            return {"error": error.message}
 
         choices = data.get("choices", [])
         if not choices:
@@ -172,8 +175,12 @@ class GLMAgent:
                 if resp.status_code != 200:
                     body = await resp.aread()
                     error_detail = body.decode("utf-8", errors="replace")[:500]
-                    logger.error(f"Stream Error: HTTP {resp.status_code} - {error_detail}")
-                    return {"error": f"GLM API 错误 (HTTP {resp.status_code}): {error_detail}"}
+                    try:
+                        response_data = json.loads(error_detail)
+                    except:
+                        response_data = {"message": error_detail}
+                    error = handle_api_error(resp.status_code, response_data, "GLM API")
+                    return {"error": error.message}
 
                 async for line in resp.aiter_lines():
                     if not line.startswith("data: "):
@@ -221,11 +228,15 @@ class GLMAgent:
                         return {"tool_calls": tcs, "assistant_msg": {"role": "assistant", "content": None, "tool_calls": tcs}}
             except httpx.HTTPStatusError as e:
                 error_detail = e.response.text[:500] if hasattr(e.response, 'text') else str(e)
-                logger.error(f"Stream Error: {error_detail}")
-                return {"error": f"GLM API 错误: {error_detail}"}
+                error = Error(
+                    code=ErrorCode.API_ERROR,
+                    message=f"GLM API 错误: {error_detail}",
+                    details={"exception_type": "HTTPStatusError"}
+                )
+                return {"error": error.message}
             except Exception as e:
-                logger.error(f"Stream Error: {type(e).__name__}: {e}")
-                return {"error": f"GLM 请求失败: {type(e).__name__}: {e}"}
+                error = handle_exception(e, "GLM 流式请求失败")
+                return {"error": error.message}
 
         return full_text if full_text else "No response from GLM."
 
