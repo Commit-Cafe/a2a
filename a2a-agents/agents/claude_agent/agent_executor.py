@@ -52,7 +52,7 @@ def _build_prompt_tools_description():
         "",
         "Available tools:",
     ]
-    from tools import TOOL_DEFINITIONS
+    from agents.tools import TOOL_DEFINITIONS
     for t in TOOL_DEFINITIONS:
         params_desc = ", ".join(
             f'"{p_name}": {p_info.get("description", "")}'
