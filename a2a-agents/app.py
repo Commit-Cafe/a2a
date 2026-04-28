@@ -968,14 +968,32 @@ def project_status(project_id):
 
 @app.route("/api/project/workspace/<session_id>/<path:filename>", methods=["GET"])
 def project_file(session_id, filename):
-    """读取工作区文件（供前端查看文档和代码）"""
+    """读取工作区文件（供前端查看文档和代码，支持子目录路径）"""
     import pathlib
     safe_session = "".join(c for c in session_id if c.isalnum() or c in "-_")
-    safe_filename = pathlib.PurePosixPath(filename).name  # 防路径遍历
+    # 防路径遍历：去掉所有 .. 组件
+    parts = pathlib.PurePosixPath(filename).parts
+    safe_parts = [p for p in parts if p != ".." and not p.startswith(".")]
+    safe_filename = os.path.join(*safe_parts) if safe_parts else ""
+    if not safe_filename:
+        return jsonify({"error": "无效文件路径"}), 400
+
     filepath = os.path.join(WORKSPACE_BASE, safe_session, safe_filename)
 
+    # 确认最终路径仍在工作区内
+    real_base = os.path.realpath(os.path.join(WORKSPACE_BASE, safe_session))
+    real_file = os.path.realpath(filepath)
+    if not real_file.startswith(real_base):
+        return jsonify({"error": "路径越权"}), 403
+
     if not os.path.isfile(filepath):
-        return jsonify({"error": "文件不存在"}), 404
+        return jsonify({"error": "文件不存在", "path": filepath}), 404
+
+    # HTML 文件直接返回（可在浏览器中打开运行）
+    if filepath.endswith((".html", ".htm")):
+        with open(filepath, "r", encoding="utf-8") as f:
+            content = f.read()
+        return Response(content, mimetype="text/html")
 
     with open(filepath, "r", encoding="utf-8") as f:
         content = f.read()

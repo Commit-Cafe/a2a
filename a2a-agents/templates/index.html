@@ -483,9 +483,21 @@ async function startWorkflow(){
             box.insertAdjacentHTML('beforeend',sysHtml(d.message||phase));
             box.insertAdjacentHTML('beforeend',arrowHtml('▼'));
             scroll(box);
-          }else if(phase==='consensus'||phase==='quality_pass'||phase==='need_fix'||phase==='max_iter'||phase==='review_result'){
+          }else if(phase==='consensus'||phase==='quality_pass'||phase==='need_fix'||phase==='max_iter'||phase==='review_result'||phase==='code_check'){
             wfPulseRemove();
             box.insertAdjacentHTML('beforeend',sysHtml(d.message||''));
+            scroll(box);
+          }else if(phase==='products_collected'){
+            wfPulseRemove();
+            let prodsHtml=d.message||'';
+            if(d.files&&d.files.length>0){
+              prodsHtml+='<br>';
+              d.files.forEach(f=>{
+                const sz=f.size>1024?(f.size/1024).toFixed(1)+' KB':f.size+' B';
+                prodsHtml+=`<div style="margin:4px 0"><a href="/api/project/workspace/${currentWfSessionId}/products/${f.agent}/${f.path}" target="_blank" style="color:var(--blue);text-decoration:none">📦 ${f.agent}/${f.path}</a> <span style="color:var(--g400);font-size:11px">(${sz})</span></div>`;
+              });
+            }
+            box.insertAdjacentHTML('beforeend','<div class="msg msg-system"><div class="bubble b-s" style="background:#f0fdf4;border-color:#bbf7d0;color:#166534;max-width:80%;text-align:left">'+prodsHtml+'</div></div>');
             scroll(box);
           }else if(phase==='completed'){
             wfPulseRemove();

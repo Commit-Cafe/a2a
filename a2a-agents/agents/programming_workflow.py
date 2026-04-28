@@ -19,6 +19,9 @@ import json
 import html
 import os
 import logging
+import re
+import shutil
+import threading
 from typing import List, Any, Optional, Callable, Dict
 from datetime import datetime
 from dataclasses import dataclass, field, asdict
@@ -555,6 +558,8 @@ class ProgrammingWorkflow:
             await self.phase2_discuss_tech_stack(session, on_progress)
             await self.phase3_assign_responsibilities(session, on_progress)
             await self.phase4_iterative_development(session, on_progress)
+            # 收集 Agent 实际创建的产物文件
+            await self._collect_products(session, on_progress)
         except Exception as e:
             session.status = "failed"
             session.error = f"{type(e).__name__}: {e}"
@@ -643,3 +648,91 @@ class ProgrammingWorkflow:
             if deps:
                 lines.append(f"  依赖: {', '.join(deps)}")
         return "\n".join(lines)
+
+    # ============================================================
+    #  产物收集：扫描 Agent 的 projects/ 目录
+    # ============================================================
+
+    def _collect_products(self, session: WorkflowSession, on_progress=None):
+        """
+        工作流完成后，扫描各 Agent 的 projects/ 目录，
+        将产物文件复制到 workspace/{session_id}/products/ 中。
+
+        Agent 通过内部 write_file 工具创建的文件在各自的
+        projects/ 目录下，工作流引擎通过 A2A 只获取文本回复，
+        无法直接知道 Agent 创建了哪些文件。此方法弥补这个断点。
+        """
+        p = lambda e: self._progress(on_progress, e)
+        sid = session.session_id
+        agents_dir = os.path.dirname(os.path.abspath(__file__))
+        products_dest = os.path.join(WORKSPACE_BASE, sid, "products")
+
+        # Agent projects 目录列表
+        agent_projects = [
+            ("claude", os.path.join(agents_dir, "claude_agent", "projects")),
+            ("glm", os.path.join(agents_dir, "glm_agent", "projects")),
+        ]
+
+        collected = []
+        for agent_name, proj_dir in agent_projects:
+            if not os.path.isdir(proj_dir):
+                continue
+
+            for root, dirs, files in os.walk(proj_dir):
+                # 跳过 README.md（Agent 生成的项目列表文件，非实际产物）
+                for fname in files:
+                    if fname == "README.md":
+                        continue
+                    src = os.path.join(root, fname)
+                    # 计算相对路径保持目录结构
+                    rel = os.path.relpath(src, proj_dir)
+                    dst = os.path.join(products_dest, agent_name, rel)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst)
+                    size = os.path.getsize(src)
+                    collected.append({
+                        "agent": agent_name,
+                        "path": rel,
+                        "size": size,
+                        "workspace_path": f"workspace/{sid}/products/{agent_name}/{rel}",
+                    })
+
+        if collected:
+            # 保存产物清单
+            manifest = {
+                "session_id": sid,
+                "collected_at": datetime.now().isoformat(),
+                "total_files": len(collected),
+                "files": collected,
+            }
+            _save_file(sid, "products/manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+
+            # 推送产物事件到前端
+            file_list = "\n".join(
+                f"  {f['agent']}/{f['path']} — {_fmt_size(f['size'])}"
+                for f in collected
+            )
+            p({
+                "phase": "products_collected",
+                "message": f"📁 收集到 {len(collected)} 个产物文件:\n{file_list}",
+                "files": collected,
+            })
+            logger.info(f"工作流 {sid}: 收集到 {len(collected)} 个产物文件")
+        else:
+            p({
+                "phase": "products_collected",
+                "message": "📁 未发现 Agent 创建的产物文件（代码可能在对话文本中）",
+                "files": [],
+            })
+
+        return collected
+
+
+def _fmt_size(size: int) -> str:
+    """格式化文件大小"""
+    if size < 1024:
+        return f"{size} B"
+    elif size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    else:
+        return f"{size / (1024 * 1024):.1f} MB"
