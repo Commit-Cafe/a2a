@@ -46,22 +46,29 @@ def sanitize_user_input(text: str) -> str:
     if not text:
         return ""
 
-    # HTML 转义
-    text = html.escape(text)
-
-    # 检测危险模式
+    # 先检测危险模式（在 HTML 转义前检测，转义后模式会变化）
     dangerous_patterns = [
         r'<script[^>]*>.*?</script>',
         r'javascript:',
         r'on\w+\s*=',
         r'eval\s*\(',
         r'expression\s*\(',
+        r'</script>',  # 防止闭合标签注入
+        r'<iframe',
+        r'<object',
+        r'<embed',
     ]
 
     import re
     for pattern in dangerous_patterns:
         if re.search(pattern, text, re.IGNORECASE):
             raise ValueError(f"检测到潜在的安全风险模式")
+
+    # HTML 转义
+    text = html.escape(text)
+
+    # JSON 转义（防止 JSON 注入，特别是在 JSON 响应中）
+    text = text.replace('\\', '\\\\').replace('"', '\\"')
 
     return text
 
@@ -93,6 +100,28 @@ def validate_input(data: dict, required_fields: list, max_lengths: dict = None) 
                 return (f"{field} too long (max {max_len} chars)", 400)
 
     return None
+
+# ──────────────────────────────────────────────
+#  敏感信息保护
+# ──────────────────────────────────────────────
+
+class SecretStr:
+    """保护敏感字符串，防止在日志和异常堆栈中泄露"""
+    def __init__(self, value: str):
+        self._value = value
+
+    def get(self) -> str:
+        return self._value
+
+    def __repr__(self):
+        return "SecretStr('***')"
+
+    def __str__(self):
+        return "***"
+
+    def __bool__(self):
+        return bool(self._value)
+
 
 # ──────────────────────────────────────────────
 #  启动验证与配置
@@ -127,12 +156,12 @@ agent_pool.register(
 
 # 保留直接实例化的 Agent（用于关闭时清理）
 claude_agent = ClaudeAgent(
-    api_key=config.ANTHROPIC_API_KEY or "",
+    api_key=SecretStr(config.ANTHROPIC_API_KEY or ""),
     base_url=os.getenv("CLAUDE_BASE_URL", "https://cc-vibe.com"),
     model=os.getenv("CLAUDE_MODEL", "claude-opus-4-6"),
 )
 glm_agent = GLMAgent(
-    api_key=config.GLM_API_KEY or "",
+    api_key=SecretStr(config.GLM_API_KEY or ""),
     base_url=os.getenv("GLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
     model=os.getenv("GLM_MODEL", "glm-5.1"),
 )
@@ -231,13 +260,35 @@ def _run_async(coro, timeout=None):
 from collections import OrderedDict
 
 class LRUCache:
-    """线程安全的 LRU 缓存，支持 TTL"""
+    """线程安全的 LRU 缓存，支持 TTL 和后台清理"""
     def __init__(self, capacity: int = None, ttl: int = None):
         self.cache = OrderedDict()
         self.capacity = capacity or config.MAX_SESSIONS
         self.ttl = ttl or config.SESSION_TIMEOUT
         self.timestamps = {}
         self.lock = threading.Lock()
+        self._shutdown = False
+
+        # 启动后台清理线程
+        self._cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True)
+        self._cleanup_thread.start()
+
+    def _cleanup_loop(self):
+        """后台清理过期项"""
+        while not self._shutdown:
+            time.sleep(60)  # 每分钟清理一次
+            with self.lock:
+                now = time.time()
+                expired = [k for k, ts in self.timestamps.items() if now - ts > self.ttl]
+                for k in expired:
+                    self.cache.pop(k, None)
+                    self.timestamps.pop(k, None)
+                if expired:
+                    logger.debug(f"LRU 缓存清理了 {len(expired)} 个过期项")
+
+    def shutdown(self):
+        """停止后台清理线程"""
+        self._shutdown = True
 
     def get(self, key):
         with self.lock:
@@ -294,6 +345,12 @@ def _shutdown_loop():
         _event_loop_manager.run_async(glm_agent.close(), timeout=config.SHUTDOWN_TIMEOUT)
     except Exception as e:
         logger.error(f"关闭 HTTP 客户端失败: {e}")
+
+    # 停止 LRU 缓存清理线程
+    try:
+        abort_events.shutdown()
+    except Exception as e:
+        logger.error(f"关闭 LRU 缓存失败: {e}")
 
     # 再关闭事件循环管理器
     try:
@@ -399,24 +456,41 @@ async def _call_streaming(name, msg, session_id, on_chunk):
 
 
 def _call_streaming_sync(name, msg, session_id):
-    """同步流式调用 Agent（使用 A2A 协议）"""
+    """同步流式调用 Agent（使用 A2A 协议）— 实时 yield chunks"""
     caller = agent_pool.get(name)
     if not caller:
         yield f"[Error] Agent '{name}' not found"
         return
 
-    chunks = []
+    import queue as _queue
+    q = _queue.Queue()
+    error_holder = [None]
+    done_flag = [False]
 
     def collect_chunk(chunk):
-        chunks.append(chunk)
+        q.put(chunk)
 
-    try:
-        _run_async(caller.call(msg, streaming=True, on_chunk=collect_chunk))
-        for chunk in chunks:
-            yield chunk
-    except Exception as e:
-        logger.error(f"Streaming sync call failed: {name}, error: {e}")
-        yield f"[Error] {type(e).__name__}: {e}"
+    def run_call():
+        try:
+            _run_async(caller.call(msg, streaming=True, on_chunk=collect_chunk))
+        except Exception as e:
+            logger.error(f"Streaming sync call failed: {name}, error: {e}")
+            error_holder[0] = f"[Error] {type(e).__name__}: {e}"
+        finally:
+            done_flag[0] = True
+            q.put(None)  # sentinel
+
+    t = threading.Thread(target=run_call, daemon=True)
+    t.start()
+
+    while True:
+        item = q.get()  # block until available
+        if item is None:
+            break
+        yield item
+
+    if error_holder[0]:
+        yield error_holder[0]
 
 
 def _is_aborted(req_id):
@@ -491,6 +565,7 @@ def chat():
     _register_abort(req_id)
 
     def generate():
+        start_time = time.time()  # 记录开始时间
         q = []
         done_flag = threading.Event()
         streamed = [False]
@@ -523,6 +598,11 @@ def chat():
         t.start()
 
         while not done_flag.is_set() or q:
+            # 超时检查（10分钟）
+            if time.time() - start_time > 600:
+                yield json.dumps({"type": "error", "data": "请求超时（10分钟）"}, ensure_ascii=False) + "\n"
+                return
+
             if _is_aborted(req_id):
                 _remove_abort(req_id)
                 yield json.dumps({"type": "aborted"}, ensure_ascii=False) + "\n"
@@ -718,7 +798,8 @@ def collab():
                 return
 
             if round_num >= 3:
-                prev = last_claude if is_claude_turn else last_glm
+                # 比较当前发言与对方上一轮发言（检测是否在重复对方观点）
+                prev = last_glm if is_claude_turn else last_claude
                 if prev and _is_similar(clean_resp, prev):
                     yield json.dumps({"step": "completed", "reason": "观点已趋同，讨论结束"}, ensure_ascii=False) + "\n"
                     _remove_abort(req_id)
@@ -767,9 +848,27 @@ def _run_workflow_in_thread(coro, progress_q, done_flag):
         loop.run_until_complete(coro)
     except Exception as e:
         progress_q.append({"phase": "error", "message": f"{type(e).__name__}: {e}"})
+        logger.error(f"工作流执行异常: {type(e).__name__}: {e}", exc_info=True)
     finally:
-        loop.close()
-        done_flag.set()
+        try:
+            # 取消所有待处理任务
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+
+            # 等待取消完成（最多等待 5 秒）
+            if pending:
+                loop.run_until_complete(asyncio.wait(pending, timeout=5.0))
+
+            # 关闭所有异步生成器
+            loop.run_until_complete(loop.shutdown_asyncgens())
+
+            # 关闭事件循环
+            loop.close()
+        except Exception as e:
+            logger.error(f"清理事件循环失败: {type(e).__name__}: {e}")
+        finally:
+            done_flag.set()
 
 
 @app.route("/api/project/user-message", methods=["POST"])
@@ -1019,25 +1118,41 @@ def project_status(project_id):
 @app.route("/api/project/workspace/<session_id>/<path:filename>", methods=["GET"])
 def project_file(session_id, filename):
     """读取工作区文件（供前端查看文档和代码，支持子目录路径）"""
+    from urllib.parse import unquote
     import pathlib
-    safe_session = "".join(c for c in session_id if c.isalnum() or c in "-_")
-    # 防路径遍历：去掉所有 .. 组件
-    parts = pathlib.PurePosixPath(filename).parts
-    safe_parts = [p for p in parts if p != ".." and not p.startswith(".")]
-    safe_filename = os.path.join(*safe_parts) if safe_parts else ""
+
+    # URL 解码（防止 %2e%2e 等编码绕过）
+    filename = unquote(filename)
+
+    # 严格验证：禁止 .. 和反斜杠
+    if ".." in filename or filename.startswith("/") or "\\" in filename:
+        return jsonify({"error": "非法路径"}), 403
+
+    # 清理 session_id（只允许字母数字和 -_）
+    safe_session = re.sub(r'[^a-zA-Z0-9_-]', '', session_id)
+    if not safe_session or safe_session != session_id:
+        return jsonify({"error": "无效的会话ID"}), 400
+
+    # 清理文件名（只允许字母数字、点、斜杠、-_）
+    safe_filename = re.sub(r'[^a-zA-Z0-9_./\-]', '', filename)
     if not safe_filename:
         return jsonify({"error": "无效文件路径"}), 400
 
     filepath = os.path.join(WORKSPACE_BASE, safe_session, safe_filename)
 
-    # 确认最终路径仍在工作区内
+    # 使用 os.path.commonpath 确保在同一根目录下（防止符号链接绕过）
     real_base = os.path.realpath(os.path.join(WORKSPACE_BASE, safe_session))
     real_file = os.path.realpath(filepath)
-    if not real_file.startswith(real_base):
+
+    try:
+        if os.path.commonpath([real_file, real_base]) != real_base:
+            return jsonify({"error": "路径越权"}), 403
+    except ValueError:
+        # Windows 上不同驱动器会抛出 ValueError
         return jsonify({"error": "路径越权"}), 403
 
     if not os.path.isfile(filepath):
-        return jsonify({"error": "文件不存在", "path": filepath}), 404
+        return jsonify({"error": "文件不存在"}), 404
 
     # HTML 文件直接返回（可在浏览器中打开运行）
     if filepath.endswith((".html", ".htm")):
@@ -1053,7 +1168,7 @@ def project_file(session_id, filename):
 
 @app.route("/api/project/workspace/<session_id>", methods=["GET"])
 def project_workspace_list(session_id):
-    """列出工作区文件"""
+    """列出工作区文件（递归列出子目录）"""
     safe_session = "".join(c for c in session_id if c.isalnum() or c in "-_")
     dir_path = os.path.join(WORKSPACE_BASE, safe_session)
 
@@ -1061,10 +1176,13 @@ def project_workspace_list(session_id):
         return jsonify({"success": True, "files": []})
 
     files = []
-    for f in sorted(os.listdir(dir_path)):
-        fp = os.path.join(dir_path, f)
-        if os.path.isfile(fp):
-            files.append({"name": f, "size": os.path.getsize(fp)})
+    for root, dirs, filenames in os.walk(dir_path):
+        for fname in sorted(filenames):
+            fp = os.path.join(root, fname)
+            rel = os.path.relpath(fp, dir_path)
+            # 统一使用正斜杠，方便前端拼接 URL
+            rel_url = rel.replace("\\", "/")
+            files.append({"name": rel_url, "size": os.path.getsize(fp)})
 
     return jsonify({"success": True, "session_id": session_id, "files": files})
 

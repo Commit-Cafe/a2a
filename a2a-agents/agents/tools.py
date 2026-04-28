@@ -58,11 +58,18 @@ ALLOWED_COMMANDS = {
 # ──────────────────────────────────────────────
 
 _todo_store = {}
+_todo_store_lock = threading.Lock()
+_MAX_TODO_SESSIONS = 100
 
 def _get_todos(session_id: str) -> list:
-    if session_id not in _todo_store:
-        _todo_store[session_id] = []
-    return _todo_store[session_id]
+    with _todo_store_lock:
+        if session_id not in _todo_store:
+            # 容量限制
+            if len(_todo_store) >= _MAX_TODO_SESSIONS:
+                oldest_key = next(iter(_todo_store))
+                del _todo_store[oldest_key]
+            _todo_store[session_id] = []
+        return _todo_store[session_id]
 
 
 async def todo_write(todos: str) -> str:
@@ -77,7 +84,8 @@ async def todo_write(todos: str) -> str:
     if not isinstance(parsed, list):
         return "Invalid format: expected a list."
 
-    _todo_store["default"] = parsed
+    with _todo_store_lock:
+        _todo_store["default"] = parsed
     summary_lines = []
     for t in parsed:
         status_icon = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}.get(t.get("status", "pending"), "⬜")
@@ -165,7 +173,7 @@ def _is_safe_url(url: str) -> bool:
 
 
 async def web_fetch(url: str) -> str:
-    """抓取网页内容（带 SSRF 防护，禁用自动重定向）"""
+    """抓取网页内容（带 SSRF 防护，禁用自动重定向，防止 DNS rebinding）"""
     if not url or len(url) > 500:
         return "URL无效"
     if not re.match(r'^https?://', url):
@@ -176,8 +184,42 @@ async def web_fetch(url: str) -> str:
         return "禁止访问该地址"
 
     try:
+        # 创建自定义传输，在连接时再次验证 DNS（防止 DNS rebinding）
+        import socket
+        from urllib.parse import urlparse
+
+        class SafeTransport(httpx.AsyncHTTPTransport):
+            async def handle_async_request(self, request):
+                # 在实际连接前再次验证 DNS
+                parsed = urlparse(str(request.url))
+                hostname = parsed.hostname
+
+                if hostname:
+                    try:
+                        addr_info = socket.getaddrinfo(hostname, None)
+                        for family, _, _, _, sockaddr in addr_info:
+                            try:
+                                ip = ipaddress.ip_address(sockaddr[0])
+                                # 检查是否解析到内网 IP（DNS rebinding 攻击）
+                                if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local:
+                                    raise ValueError(f"DNS rebinding detected: {hostname} -> {sockaddr[0]}")
+
+                                for network in BLOCKED_NETWORKS:
+                                    if ip in network:
+                                        raise ValueError(f"DNS rebinding to blocked network: {hostname} -> {sockaddr[0]}")
+                            except ValueError as e:
+                                if "DNS rebinding" in str(e):
+                                    raise
+                    except socket.gaierror:
+                        pass
+
+                return await super().handle_async_request(request)
+
+        # 使用自定义传输
+        transport = SafeTransport()
+
         # 禁用自动重定向，手动处理每次跳转
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, transport=transport) as client:
             current_url = url
             redirect_count = 0
             max_redirects = 5
@@ -442,6 +484,26 @@ _DANGEROUS_ATTRS = {
 
 
 def _validate_code_safety(code: str) -> str | None:
+    # 添加字符串拼接检测（防止绕过魔术方法检查）
+    if "__" in code:
+        return "不允许在代码中使用双下划线（魔术方法/属性）"
+
+    # 禁止属性访问函数（可能绕过检查）
+    if any(func in code for func in ["getattr", "setattr", "delattr", "hasattr"]):
+        return "不允许使用属性访问函数（getattr/setattr/delattr/hasattr）"
+
+    # 限制代码长度
+    if len(code) > MAX_CODE_LENGTH:
+        return f"代码过长（最大 {MAX_CODE_LENGTH} 字符）"
+
+    # 禁止多行字符串（可能隐藏恶意代码）
+    if '"""' in code or "'''" in code:
+        return "不允许使用多行字符串"
+
+    # 禁止字符串格式化可能导致的注入
+    if any(pattern in code for pattern in ["{__", "f'{__", 'f"{__']):
+        return "不允许在格式化字符串中访问魔术方法"
+
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
@@ -491,11 +553,14 @@ async def execute_code(code: str) -> str:
             }
         }
 
-        loop = asyncio.get_event_loop()
-        await asyncio.wait_for(
-            loop.run_in_executor(None, exec, code, global_vars, local_vars),
-            timeout=CODE_EXECUTION_TIMEOUT
-        )
+        loop = asyncio.new_event_loop()
+        try:
+            await asyncio.wait_for(
+                loop.run_in_executor(None, exec, code, global_vars, local_vars),
+                timeout=CODE_EXECUTION_TIMEOUT
+            )
+        finally:
+            loop.close()
 
         parts = []
         if output_lines:
@@ -650,7 +715,7 @@ async def list_directory(path: str = ".") -> str:
 
 
 def _validate_command(command: str) -> tuple[bool, str]:
-    """验证命令是否在白名单内"""
+    """验证命令是否在白名单内（防止命令注入）"""
     parts = command.split()
     if not parts:
         return False, "命令为空"
@@ -666,6 +731,21 @@ def _validate_command(command: str) -> tuple[bool, str]:
         # 跳过以 - 开头的参数
         if not subcmd.startswith("-") and subcmd not in allowed_subcmds:
             return False, f"子命令不在白名单内: {cmd} {subcmd}。允许的子命令: {', '.join(allowed_subcmds)}"
+
+    # 严格验证所有参数，防止配置注入和命令注入
+    for part in parts[1:]:
+        # 禁止危险的配置注入参数
+        if part.startswith("-c") or (part.startswith("--") and "=" in part and "config" in part.lower()):
+            return False, "不允许使用配置注入参数（-c, --config=）"
+
+        # 禁止包含危险字符的参数
+        dangerous_chars = [";", "|", "&", "$", "`", "\n", "\r"]
+        if any(c in part for c in dangerous_chars):
+            return False, f"参数包含危险字符: {part}"
+
+        # 禁止命令替换
+        if "$(" in part or "${" in part or "`" in part:
+            return False, f"参数包含命令替换: {part}"
 
     return True, ""
 

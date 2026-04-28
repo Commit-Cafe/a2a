@@ -93,11 +93,16 @@ class UserMessageChannel:
 # 全局通道注册表: session_id -> UserMessageChannel
 _user_channels_lock = threading.Lock()
 _user_channels: Dict[str, UserMessageChannel] = {}
+_MAX_USER_CHANNELS = 200
 
 
 def get_user_channel(session_id: str) -> UserMessageChannel:
     with _user_channels_lock:
         if session_id not in _user_channels:
+            # 容量限制：超过上限时清理最旧的通道
+            if len(_user_channels) >= _MAX_USER_CHANNELS:
+                oldest_key = next(iter(_user_channels))
+                del _user_channels[oldest_key]
             _user_channels[session_id] = UserMessageChannel()
         return _user_channels[session_id]
 
@@ -616,7 +621,7 @@ class ProgrammingWorkflow:
             await self.phase3_assign_responsibilities(session, on_progress)
             await self.phase4_iterative_development(session, on_progress)
             # 收集 Agent 实际创建的产物文件
-            await self._collect_products(session, on_progress)
+            self._collect_products(session, on_progress)
         except Exception as e:
             session.status = "failed"
             session.error = f"{type(e).__name__}: {e}"
@@ -661,7 +666,7 @@ class ProgrammingWorkflow:
             match = re.search(pattern, review_text, re.IGNORECASE)
             if match:
                 return min(float(match.group(1)), 10.0)
-        return 8.0
+        return 5.0
 
     def _parse_task_list(self, text: str) -> List[Dict[str, Any]]:
         import re

@@ -4,6 +4,7 @@ import re
 import asyncio
 import os
 import traceback
+import threading
 
 from agents.tools import TOOL_MAP, get_claude_tools, build_reminder
 from agents.session_manager import SessionManager
@@ -30,7 +31,37 @@ _native_tools_cache = {}
 
 logger = logging.getLogger("claude-agent")
 
-_shared_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0))
+# 使用线程本地存储管理 HTTP 客户端（防止多线程环境下连接泄露）
+_client_local = threading.local()
+
+
+def _sanitize_for_log(data, max_len=100):
+    """脱敏日志数据，隐藏敏感字段"""
+    if isinstance(data, dict):
+        sanitized = {}
+        sensitive_keys = {'password', 'token', 'api_key', 'secret', 'credential', 'auth', 'key'}
+        for k, v in data.items():
+            if any(sk in str(k).lower() for sk in sensitive_keys):
+                sanitized[k] = "***"
+            elif isinstance(v, (dict, list)):
+                sanitized[k] = _sanitize_for_log(v, max_len)
+            else:
+                sanitized[k] = v
+        result = str(sanitized)
+    else:
+        result = str(data)
+
+    return result[:max_len] + "..." if len(result) > max_len else result
+
+
+def _get_http_client():
+    """获取线程本地的 HTTP 客户端"""
+    if not hasattr(_client_local, 'client') or _client_local.client.is_closed:
+        _client_local.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(180.0, connect=15.0),
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5)
+        )
+    return _client_local.client
 
 
 def _build_prompt_tools_description():
@@ -145,17 +176,21 @@ class ClaudeAgent:
         + _build_prompt_tools_description()
     )
 
-    def __init__(self, api_key: str, base_url: str, model: str):
-        self.api_key = api_key
+    def __init__(self, api_key, base_url: str, model: str):
+        # 支持 SecretStr 或普通字符串
+        if hasattr(api_key, 'get'):
+            self.api_key = api_key.get()
+        else:
+            self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
         self._use_native_tools = None
 
     async def close(self):
         """关闭共享的 HTTP 客户端"""
-        global _shared_client
-        if _shared_client and not _shared_client.is_closed:
-            await _shared_client.aclose()
+        # 清理线程本地的 HTTP 客户端
+        if hasattr(_client_local, 'client') and not _client_local.client.is_closed:
+            await _client_local.client.aclose()
 
     async def _detect_native_tools(self):
         cache_key = f"{self.base_url}:{self.model}"
@@ -179,7 +214,7 @@ class ClaudeAgent:
         }
 
         try:
-            r = await _shared_client.post(url, headers=headers, json=payload)
+            r = await _get_http_client().post(url, headers=headers, json=payload)
             if r.status_code == 200:
                 data = r.json()
                 has_tool_use = any(
@@ -298,7 +333,7 @@ class ClaudeAgent:
                     for tc in tool_calls:
                         tool_name = tc.get("name", "")
                         tool_args = tc.get("arguments", {})
-                        logger.debug(f"Prompt Tool Call: {tool_name}({tool_args})")
+                        logger.debug(f"Prompt Tool Call: {tool_name}({_sanitize_for_log(tool_args)})")
 
                         func = TOOL_MAP.get(tool_name)
                         if func:
@@ -367,7 +402,7 @@ class ClaudeAgent:
         tool_calls = []
         tool_input_json = ""
 
-        async with _shared_client.stream("POST", url, headers=headers, json=payload) as resp:
+        async with _get_http_client().stream("POST", url, headers=headers, json=payload) as resp:
             try:
                 if resp.status_code != 200:
                     body = await resp.aread()
@@ -449,7 +484,7 @@ class ClaudeAgent:
             tool_input = block.get("input", {})
             tool_id = block.get("id", "")
 
-            logger.debug(f"Tool Call: {tool_name}({tool_input})")
+            logger.debug(f"Tool Call: {tool_name}({_sanitize_for_log(tool_input)})")
 
             func = TOOL_MAP.get(tool_name)
             if func:
