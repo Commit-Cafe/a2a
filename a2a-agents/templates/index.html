@@ -372,6 +372,7 @@ document.getElementById('input-claude').focus();
 // ── 编程协作工作流 ──
 let workflowRunning=false;
 let workflowController=null;
+let heartbeatTimer=null;
 
 function setWorkflowRunning(running){
   workflowRunning=running;
@@ -382,6 +383,7 @@ function setWorkflowRunning(running){
   sendBtn.disabled=running;
   sendBtn.style.display=running?'none':'inline-block';
   stopBtn.style.display=running?'inline-block':'none';
+  if(!running&&heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null}
 }
 
 function stopWorkflow(){
@@ -390,39 +392,35 @@ function stopWorkflow(){
   setWorkflowRunning(false);
 }
 
-function phaseLabel(phase){
-  const labels={
-    'phase1_start':'🚀 阶段1: 共同理解用户需求',
-    'phase1_claude':'  📝 Claude 正在分析需求...',
-    'phase1_glm':'  📝 GLM 正在补充中文生态视角...',
-    'phase1_synthesis':'  📝 Claude 正在综合生成 PRD...',
-    'phase1_done':'✅ 阶段1完成：PRD 已生成',
-    'phase2_start':'🚀 阶段2: 讨论技术选型',
-    'phase2_claude_proposal':'  🛠 Claude 正在提出候选技术方案...',
-    'phase2_discuss':'  🛠 技术选型讨论中...',
-    'phase2_consensus':'  🛠 达成共识！',
-    'phase2_decision':'  🛠 正在生成最终技术决策...',
-    'phase2_done':'✅ 阶段2完成：技术选型已确定',
-    'phase3_start':'🚀 阶段3: 任务分工',
-    'phase3_breakdown':'  📋 Claude 正在拆解任务...',
-    'phase3_evaluate':'  📋 GLM 正在评估工作量...',
-    'phase3_assign':'  📋 Claude 正在分配职责...',
-    'phase3_done':'✅ 阶段3完成：任务分工已确定',
-    'phase4_start':'🚀 阶段4: 迭代实现',
-    'phase4_iter':'  💻 开始新一轮迭代...',
-    'phase4_implement':'  💻 GLM 正在实现代码...',
-    'phase4_review':'  💻 Claude 正在审查代码...',
-    'phase4_score':'  💻 代码审查评分完成',
-    'phase4_pass':'  💻 代码质量达标！',
-    'phase4_fix':'  💻 代码需要修复，进入下一轮...',
-    'phase4_max_iter':'  💻 已达最大迭代轮次',
-    'phase4_summary':'  💻 正在生成最终总结...',
-    'phase4_done':'✅ 阶段4完成：项目开发完成',
-    'completed':'🎉 全部工作流完成！',
-    'error':'❌ 工作流出错',
-    'aborted':'⏹ 已停止',
-  };
-  return labels[phase]||phase;
+// 内容卡片渲染
+function wfContentCard(d){
+  const isClaude=d.speaker==='claude';
+  const avClass=isClaude?'av-c':'av-g';
+  const bubbleClass=isClaude?'b-c':'b-g';
+  const agentName=isClaude?'Claude':'GLM-5.1';
+  const initial=agentName[0];
+  const fileTag=d.file?`<div style="font-size:11px;color:var(--g400);margin-top:6px">📄 ${d.file}</div>`:'';
+  const preview=d.content&&d.content.length>2000?d.content.substring(0,2000)+'\n\n---\n*(内容已截断，完整内容已保存到文件)*':(d.content||'');
+  return `<div class="msg msg-agent"><div class="avatar ${avClass}">${initial}</div><div class="msg-body"><div class="msg-name">${agentName} · ${d.title} <span class="msg-time">${ts()}</span></div><div class="bubble ${bubbleClass}">${md(preview)}${fileTag}</div></div></div>`;
+}
+
+// 心跳指示器
+function wfPulseEl(){
+  let el=document.getElementById('wf-pulse');
+  if(!el){
+    const box=document.getElementById('chat-workflow');
+    box.insertAdjacentHTML('beforeend','<div id="wf-pulse" class="msg msg-system"><div class="thinking" id="wf-pulse-inner">正在运行 <span class="dots"><span></span><span></span><span></span></span> <span id="wf-pulse-text"></span></div></div>');
+    el=document.getElementById('wf-pulse');
+  }
+  return el;
+}
+function wfPulseUpdate(task){
+  const el=document.getElementById('wf-pulse-text');
+  if(el)el.textContent=task||'';
+}
+function wfPulseRemove(){
+  const el=document.getElementById('wf-pulse');
+  if(el)el.remove();
 }
 
 async function startWorkflow(){
@@ -433,7 +431,6 @@ async function startWorkflow(){
   clearEmpty('workflow');
   const box=document.getElementById('chat-workflow');
   box.insertAdjacentHTML('beforeend',userHtml(msg));
-  box.insertAdjacentHTML('beforeend',sysHtml('🚀 启动编程协作工作流...'));
   scroll(box);
   setWorkflowRunning(true);
 
@@ -463,46 +460,67 @@ async function startWorkflow(){
         if(!line.trim())continue;
         try{
           const d=JSON.parse(line);
-          const label=phaseLabel(d.phase||'');
+          const phase=d.phase||'';
 
-          if(d.phase==='completed'){
-            box.insertAdjacentHTML('beforeend',sysHtml(label));
+          if(phase==='content'){
+            // 实际内容输出 — 最重要的事件
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',wfContentCard(d));
+            scroll(box);
+          }else if(phase==='thinking'){
+            // Agent 正在思考（带任务描述）
+            wfPulseUpdate(d.task||'');
+            wfPulseEl();
+            scroll(box);
+          }else if(phase==='heartbeat'){
+            // 心跳，确认服务还在运行 — 不渲染任何东西
+          }else if(phase==='phase1_start'||phase==='phase2_start'||phase==='phase3_start'||phase==='phase4_start'||phase==='iteration_start'){
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',sysHtml(d.message||phase));
+            scroll(box);
+          }else if(phase.endsWith('_done')){
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',sysHtml(d.message||phase));
+            box.insertAdjacentHTML('beforeend',arrowHtml('▼'));
+            scroll(box);
+          }else if(phase==='consensus'||phase==='quality_pass'||phase==='need_fix'||phase==='max_iter'||phase==='review_result'){
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',sysHtml(d.message||''));
+            scroll(box);
+          }else if(phase==='completed'){
+            wfPulseRemove();
+            let summaryHtml='🎉 全部工作流完成！';
             if(d.summary){
               const s=d.summary;
-              box.insertAdjacentHTML('beforeend',sysHtml(
-                `📊 工作流总结: PRD=${s.prd_generated?'✅':'❌'} | 技术方案=${s.tech_decision_made?'✅':'❌'} | 任务=${s.tasks_defined?'✅':'❌'} | 迭代${s.iterations}轮 | 质量分${s.quality_score}/10`
-              ));
+              summaryHtml=`🎉 工作流完成!<br>PRD ${s.prd_generated?'✅':'❌'} | 技术方案 ${s.tech_decision_made?'✅':'❌'} | 任务分工 ${s.tasks_defined?'✅':'❌'} | 迭代${s.iterations}轮 | 质量分${s.quality_score}/10`;
+              if(s.workspace)summaryHtml+=`<br><br>📁 工作区: <code>${s.workspace}</code> (所有文档和代码已保存)`;
             }
+            box.insertAdjacentHTML('beforeend',sysHtml(summaryHtml));
             scroll(box);
-          }else if(d.phase==='error'){
+          }else if(phase==='error'){
+            wfPulseRemove();
             box.insertAdjacentHTML('beforeend',errHtml(d.message||'未知错误'));
             scroll(box);
-          }else if(d.phase==='aborted'){
-            box.insertAdjacentHTML('beforeend',sysHtml(label));
+          }else if(phase==='aborted'){
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',sysHtml('⏹ 已停止'));
             scroll(box);
-          }else if(d.phase){
-            // 阶段进度更新
-            if(d.phase.endsWith('_done')){
-              box.insertAdjacentHTML('beforeend',sysHtml(label));
-              box.insertAdjacentHTML('beforeend',arrowHtml('▼'));
-            }else if(d.phase.includes('claude')){
-              box.insertAdjacentHTML('beforeend',claudeHtml(label));
-            }else if(d.phase.includes('glm')){
-              box.insertAdjacentHTML('beforeend',glmHtml(label));
-            }else{
-              box.insertAdjacentHTML('beforeend',sysHtml(label));
-            }
+          }else{
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',sysHtml(d.message||phase));
             scroll(box);
           }
         }catch(e){}
       }
     }
   }catch(e){
+    wfPulseRemove();
     if(e.name!=='AbortError'){
       box.insertAdjacentHTML('beforeend',errHtml(e.message));
       scroll(box);
     }
   }finally{
+    wfPulseRemove();
     setWorkflowRunning(false);
     workflowController=null;
   }

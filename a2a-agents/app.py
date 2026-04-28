@@ -724,7 +724,7 @@ def collab():
 #  编程协作工作流 API (Programming Collaboration Workflow)
 # ──────────────────────────────────────────────
 
-from agents.programming_workflow import ProgrammingWorkflow, WorkflowSession
+from agents.programming_workflow import ProgrammingWorkflow, WorkflowSession, WORKSPACE_BASE
 from dataclasses import asdict
 
 # 工作流会话存储（线程安全，LRU 淘汰）
@@ -734,29 +734,32 @@ _workflow_sessions: dict = {}
 
 
 def _serialize_session(session: WorkflowSession) -> dict:
-    """将 WorkflowSession 序列化为 JSON 安全的字典"""
     try:
         return asdict(session)
     except Exception:
-        return {
-            "session_id": session.session_id,
-            "user_request": session.user_request,
-            "status": session.status,
-            "error": session.error,
-        }
+        return {"session_id": session.session_id, "user_request": session.user_request,
+                "status": session.status, "error": session.error}
+
+
+def _run_workflow_in_thread(coro, progress_q, done_flag):
+    """
+    在独立线程中运行工作流协程，使用独立的事件循环。
+    这样工作流不受主事件循环超时限制。
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(coro)
+    except Exception as e:
+        progress_q.append({"phase": "error", "message": f"{type(e).__name__}: {e}"})
+    finally:
+        loop.close()
+        done_flag.set()
 
 
 @app.route("/api/project/start", methods=["POST"])
 def project_start():
-    """
-    启动完整编程协作工作流（4阶段，流式进度推送）
-
-    阶段:
-      1. 共同理解用户需求 (phase1)
-      2. 讨论技术选型 (phase2)
-      3. 职责任务和分工 (phase3)
-      4. 多轮迭代实现 (phase4)
-    """
+    """启动完整编程协作工作流（4阶段，SSE 流式推送）"""
     data = request.json
     if not data:
         return jsonify({"error": "invalid request"}), 400
@@ -774,33 +777,27 @@ def project_start():
     def generate():
         progress_q = []
         done_flag = threading.Event()
-        error_holder = [None]
+        session_holder = [None]
 
-        def on_progress(phase_key: str, message: str):
-            progress_q.append({"phase": phase_key, "message": message})
+        def on_progress(event: dict):
+            progress_q.append(event)
 
-        def run_workflow():
-            try:
-                workflow = ProgrammingWorkflow(agent_pool)
-                session = _run_async(
-                    workflow.run_full_workflow(requirements, on_progress=on_progress),
-                    timeout=600  # 10 分钟总超时
-                )
-                with _wf_sessions_lock:
-                    # LRU 淘汰
-                    if len(_workflow_sessions) >= MAX_WORKFLOW_SESSIONS:
-                        oldest_key = next(iter(_workflow_sessions))
-                        del _workflow_sessions[oldest_key]
-                    _workflow_sessions[session.session_id] = session
-                progress_q.append({"phase": "completed", "session_id": session.session_id})
-            except Exception as e:
-                error_holder[0] = f"{type(e).__name__}: {e}"
-                progress_q.append({"phase": "error", "message": error_holder[0]})
-            finally:
-                done_flag.set()
+        async def run():
+            workflow = ProgrammingWorkflow(agent_pool)
+            session = await workflow.run_full_workflow(requirements, on_progress=on_progress)
+            session_holder[0] = session
+            with _wf_sessions_lock:
+                if len(_workflow_sessions) >= MAX_WORKFLOW_SESSIONS:
+                    oldest_key = next(iter(_workflow_sessions))
+                    del _workflow_sessions[oldest_key]
+                _workflow_sessions[session.session_id] = session
 
-        t = threading.Thread(target=run_workflow, daemon=True)
+        t = threading.Thread(target=_run_workflow_in_thread,
+                             args=(run(), progress_q, done_flag), daemon=True)
         t.start()
+
+        heartbeat_interval = 3.0
+        last_heartbeat = time.time()
 
         while not done_flag.is_set() or progress_q:
             if _is_aborted(req_id):
@@ -810,26 +807,46 @@ def project_start():
 
             if progress_q:
                 item = progress_q.pop(0)
-                if item.get("phase") == "error":
-                    yield json.dumps({"phase": "error", "message": item["message"]}, ensure_ascii=False) + "\n"
+                phase = item.get("phase", "")
+
+                if phase == "error":
+                    yield json.dumps(item, ensure_ascii=False) + "\n"
                     return
-                elif item.get("phase") == "completed":
-                    session_id = item.get("session_id", "")
-                    session = _workflow_sessions.get(session_id)
-                    result = {"phase": "completed", "session_id": session_id}
-                    if session:
-                        result["summary"] = {
-                            "prd_generated": bool(session.prd),
-                            "tech_decision_made": bool(session.tech_decision),
-                            "tasks_defined": len(session.task_list) > 0 or bool(session.responsibility_map),
-                            "iterations": session.iteration_count,
-                            "quality_score": session.quality_score,
-                        }
-                    yield json.dumps(result, ensure_ascii=False) + "\n"
+                elif phase == "content":
+                    # 推送实际内容到前端
+                    yield json.dumps(item, ensure_ascii=False) + "\n"
+                elif phase == "thinking":
+                    yield json.dumps(item, ensure_ascii=False) + "\n"
+                    last_heartbeat = time.time()
+                elif phase == "completed":
+                    pass  # 由 phase4_done 触发
                 else:
                     yield json.dumps(item, ensure_ascii=False) + "\n"
+
+                last_heartbeat = time.time()
             else:
-                time.sleep(0.1)
+                # 心跳：每 3 秒推送一次，让前端知道还在运行
+                now = time.time()
+                if now - last_heartbeat >= heartbeat_interval:
+                    last_heartbeat = now
+                    yield json.dumps({"phase": "heartbeat", "time": now}, ensure_ascii=False) + "\n"
+                time.sleep(0.15)
+
+        # 最终推送完成信息
+        session = session_holder[0]
+        if session:
+            result = {"phase": "completed", "session_id": session.session_id}
+            result["summary"] = {
+                "prd_generated": bool(session.prd),
+                "tech_decision_made": bool(session.tech_decision),
+                "tasks_defined": len(session.task_list) > 0 or bool(session.responsibility_map),
+                "iterations": session.iteration_count,
+                "quality_score": session.quality_score,
+                "workspace": f"workspace/{session.session_id}/",
+            }
+            yield json.dumps(result, ensure_ascii=False) + "\n"
+        else:
+            yield json.dumps({"phase": "completed", "error": "session lost"}, ensure_ascii=False) + "\n"
 
         _remove_abort(req_id)
 
@@ -838,11 +855,7 @@ def project_start():
 
 @app.route("/api/project/phase/<phase_name>", methods=["POST"])
 def project_run_phase(phase_name):
-    """
-    单独运行某个阶段（支持断点续跑）
-
-    phase_name: phase1 / phase2 / phase3 / phase4
-    """
+    """单独运行某个阶段（支持断点续跑）"""
     valid_phases = ("phase1", "phase2", "phase3", "phase4")
     if phase_name not in valid_phases:
         return jsonify({"error": f"无效阶段: {phase_name}，可选: {valid_phases}"}), 400
@@ -851,7 +864,6 @@ def project_run_phase(phase_name):
     if not data:
         return jsonify({"error": "invalid request"}), 400
 
-    # 从已有会话恢复，或创建新会话
     session_id = data.get("session_id", "")
     requirements = data.get("requirements", "")
 
@@ -877,10 +889,9 @@ def project_run_phase(phase_name):
     def generate():
         progress_q = []
         done_flag = threading.Event()
-        error_holder = [None]
 
-        def on_progress(phase_key: str, message: str):
-            progress_q.append({"phase": phase_key, "message": message})
+        def on_progress(event: dict):
+            progress_q.append(event)
 
         phase_methods = {
             "phase1": "phase1_understand_requirements",
@@ -889,23 +900,16 @@ def project_run_phase(phase_name):
             "phase4": "phase4_iterative_development",
         }
 
-        def run_phase():
-            try:
-                workflow = ProgrammingWorkflow(agent_pool)
-                method_name = phase_methods[phase_name]
-                _run_async(
-                    getattr(workflow, method_name)(session, on_progress=on_progress),
-                    timeout=300
-                )
-                progress_q.append({"phase": "phase_done", "phase_name": phase_name})
-            except Exception as e:
-                error_holder[0] = f"{type(e).__name__}: {e}"
-                progress_q.append({"phase": "error", "message": error_holder[0]})
-            finally:
-                done_flag.set()
+        async def run():
+            workflow = ProgrammingWorkflow(agent_pool)
+            await getattr(workflow, phase_methods[phase_name])(session, on_progress=on_progress)
 
-        t = threading.Thread(target=run_phase, daemon=True)
+        t = threading.Thread(target=_run_workflow_in_thread,
+                             args=(run(), progress_q, done_flag), daemon=True)
         t.start()
+
+        heartbeat_interval = 3.0
+        last_heartbeat = time.time()
 
         while not done_flag.is_set() or progress_q:
             if _is_aborted(req_id):
@@ -915,29 +919,20 @@ def project_run_phase(phase_name):
 
             if progress_q:
                 item = progress_q.pop(0)
-                if item.get("phase") == "error":
+                phase = item.get("phase", "")
+
+                if phase == "error":
                     yield json.dumps(item, ensure_ascii=False) + "\n"
                     return
-                elif item.get("phase") == "phase_done":
-                    # 返回该阶段的结果摘要
-                    result_map = {
-                        "phase1": {"prd": session.prd[:2000] if session.prd else ""},
-                        "phase2": {"tech_decision": session.tech_decision[:2000] if session.tech_decision else "",
-                                    "discussion_rounds": len(session.discussion_rounds)},
-                        "phase3": {"task_count": len(session.task_list),
-                                    "responsibility_map": session.responsibility_map[:2000] if session.responsibility_map else ""},
-                        "phase4": {"iterations": session.iteration_count,
-                                    "quality_score": session.quality_score},
-                    }
-                    yield json.dumps({
-                        **item,
-                        "session_id": session.session_id,
-                        "results": result_map.get(phase_name, {}),
-                    }, ensure_ascii=False) + "\n"
                 else:
                     yield json.dumps(item, ensure_ascii=False) + "\n"
+                last_heartbeat = time.time()
             else:
-                time.sleep(0.1)
+                now = time.time()
+                if now - last_heartbeat >= heartbeat_interval:
+                    last_heartbeat = now
+                    yield json.dumps({"phase": "heartbeat", "time": now}, ensure_ascii=False) + "\n"
+                time.sleep(0.15)
 
         _remove_abort(req_id)
 
@@ -947,17 +942,11 @@ def project_run_phase(phase_name):
 @app.route("/api/project/status/<project_id>", methods=["GET"])
 def project_status(project_id):
     """查询工作流会话状态"""
-    # 先查内存中的工作流会话
     with _wf_sessions_lock:
         session = _workflow_sessions.get(project_id)
     if session:
-        return jsonify({
-            "success": True,
-            "source": "workflow",
-            "session": _serialize_session(session),
-        })
+        return jsonify({"success": True, "source": "workflow", "session": _serialize_session(session)})
 
-    # 兼容旧的文件存储
     try:
         from agents.tools import read_file
         project_file = f"projects/{project_id}/project.json"
@@ -975,6 +964,41 @@ def project_status(project_id):
     except Exception as e:
         logger.error(f"查询项目状态失败: {type(e).__name__}: {e}")
         return jsonify({"error": f"查询失败: {type(e).__name__}"}), 500
+
+
+@app.route("/api/project/workspace/<session_id>/<path:filename>", methods=["GET"])
+def project_file(session_id, filename):
+    """读取工作区文件（供前端查看文档和代码）"""
+    import pathlib
+    safe_session = "".join(c for c in session_id if c.isalnum() or c in "-_")
+    safe_filename = pathlib.PurePosixPath(filename).name  # 防路径遍历
+    filepath = os.path.join(WORKSPACE_BASE, safe_session, safe_filename)
+
+    if not os.path.isfile(filepath):
+        return jsonify({"error": "文件不存在"}), 404
+
+    with open(filepath, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    return jsonify({"success": True, "content": content, "file": filepath})
+
+
+@app.route("/api/project/workspace/<session_id>", methods=["GET"])
+def project_workspace_list(session_id):
+    """列出工作区文件"""
+    safe_session = "".join(c for c in session_id if c.isalnum() or c in "-_")
+    dir_path = os.path.join(WORKSPACE_BASE, safe_session)
+
+    if not os.path.isdir(dir_path):
+        return jsonify({"success": True, "files": []})
+
+    files = []
+    for f in sorted(os.listdir(dir_path)):
+        fp = os.path.join(dir_path, f)
+        if os.path.isfile(fp):
+            files.append({"name": f, "size": os.path.getsize(fp)})
+
+    return jsonify({"success": True, "session_id": session_id, "files": files})
 
 
 @app.route("/api/history")
