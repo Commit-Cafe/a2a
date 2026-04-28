@@ -130,21 +130,21 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
       </div>
     </div>
     <div class="page" id="page-collab">
-      <div class="page-header"><h2>🤝 协作空间</h2><p>Claude 与 GLM-5.1 的协作通信 · 自动展示委派和合作过程</p></div>
-      <div class="chat-box" id="chat-collab"><div class="empty"><div class="empty-icon">🤝</div><div class="empty-text">协作通信将在这里展示</div><div class="empty-hint">在 Claude 或 GLM 窗口触发委派<br>或直接输入话题发起协作讨论</div></div></div>
+      <div class="page-header"><h2>🤝 协作空间</h2><p>Claude 与 GLM-5.1 协作讨论 · 你随时可以插话参与</p></div>
+      <div class="chat-box" id="chat-collab"><div class="empty"><div class="empty-icon">🤝</div><div class="empty-text">协作通信将在这里展示</div><div class="empty-hint">在 Claude 或 GLM 窗口触发委派<br>或直接输入话题发起协作讨论<br>讨论过程中你可以随时发言提醒和反馈</div></div></div>
       <div class="input-row">
-        <input id="input-collab" placeholder="输入话题发起协作讨论..." autocomplete="off" onkeydown="if(event.key==='Enter')sendCollab()">
+        <input id="input-collab" placeholder="输入话题或讨论中的反馈..." autocomplete="off" onkeydown="if(event.key==='Enter')sendCollab()">
         <button class="stop-btn" id="stop-collab" onclick="stopChat('collab')">⏹ 停止</button>
         <button class="send-btn" id="send-collab" onclick="sendCollab()">讨论</button>
       </div>
     </div>
     <div class="page" id="page-workflow">
-      <div class="page-header"><h2>🚀 编程协作工作流</h2><p>4阶段协作：需求理解 → 技术讨论 → 任务分工 → 迭代实现</p></div>
-      <div class="chat-box" id="chat-workflow"><div class="empty"><div class="empty-icon">🚀</div><div class="empty-text">输入项目需求，启动完整协作工作流</div><div class="empty-hint">Claude + GLM-5.1 将共同完成：<br>1️⃣ 需求分析 · 2️⃣ 技术选型讨论 · 3️⃣ 任务分工 · 4️⃣ 迭代开发<br>试试 "开发一个在线待办事项应用"</div></div></div>
+      <div class="page-header"><h2>🚀 编程协作工作流</h2><p>4阶段协作：需求理解 → 技术讨论 → 任务分工 → 迭代实现 · 运行中可随时发言</p></div>
+      <div class="chat-box" id="chat-workflow"><div class="empty"><div class="empty-icon">🚀</div><div class="empty-text">输入项目需求，启动完整协作工作流</div><div class="empty-hint">Claude + GLM-5.1 将共同完成：<br>1️⃣ 需求分析 · 2️⃣ 技术选型讨论 · 3️⃣ 任务分工 · 4️⃣ 迭代开发<br>运行过程中你可以随时发言，反馈会自动注入<br>试试 "开发一个在线待办事项应用"</div></div></div>
       <div class="input-row">
-        <input id="input-workflow" placeholder="描述你的项目需求..." autocomplete="off" onkeydown="if(event.key==='Enter')startWorkflow()">
+        <input id="input-workflow" placeholder="描述项目需求，或在工作流运行中随时发言反馈..." autocomplete="off" onkeydown="if(event.key==='Enter')wfSendOrStart()">
         <button class="stop-btn" id="stop-workflow" onclick="stopWorkflow()">⏹ 停止</button>
-        <button class="send-btn" id="send-workflow" onclick="startWorkflow()">启动工作流</button>
+        <button class="send-btn" id="send-workflow" onclick="wfSendOrStart()">启动工作流</button>
       </div>
     </div>
   </div>
@@ -302,16 +302,23 @@ async function sendCollab(){
   clearEmpty('collab');const box=document.getElementById('chat-collab');
   box.insertAdjacentHTML('beforeend',userHtml(msg));scroll(box);
 
-  // 智能提取轮次数：查找"X轮"、"X回合"、"X辩"等关键词
-  let maxRounds=3;  // 默认3轮
+  // 如果协作讨论正在运行，发送为用户反馈
+  if(currentControllers['collab']){
+    try{
+      await fetch('/api/collab/user-message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg,collab_id:sessionId})});
+      box.insertAdjacentHTML('beforeend',sysHtml('📨 你的反馈已注入讨论'));
+      scroll(box);
+    }catch(e){}
+    return;
+  }
+
+  // 否则发起新讨论
+  let maxRounds=3;
   const roundMatch=msg.match(/(\d+)\s*[轮回合辩]/);
   if(roundMatch){
     const num=parseInt(roundMatch[1]);
-    if(num>0 && num<=20){
-      maxRounds=num*2;  // 如果是"4轮"，实际需要8次发言（每方4次）
-    }
+    if(num>0 && num<=20) maxRounds=num*2;
   }
-
   await runCollab(msg,maxRounds);
 }
 
@@ -361,6 +368,7 @@ async function runCollab(topic,maxRounds=3){
           else if(d.status==='error'){removeThinking();box.insertAdjacentHTML('beforeend',errHtml(d.data));scroll(box)}
           else if(d.step==='completed'){removeThinking();box.insertAdjacentHTML('beforeend',sysHtml('✅ 协作讨论完成！'));scroll(box)}
           else if(d.step==='aborted'){removeThinking();box.insertAdjacentHTML('beforeend',sysHtml('⏹ 已停止'));scroll(box)}
+          else if(d.step==='user_feedback'){/* 静默：用户反馈已在前端展示过 */}
         }catch(e){}
       }
     }
@@ -373,17 +381,67 @@ document.getElementById('input-claude').focus();
 let workflowRunning=false;
 let workflowController=null;
 let heartbeatTimer=null;
+let currentWfSessionId='';  // 跟踪当前工作流的 session_id
 
 function setWorkflowRunning(running){
   workflowRunning=running;
   const input=document.getElementById('input-workflow');
   const sendBtn=document.getElementById('send-workflow');
   const stopBtn=document.getElementById('stop-workflow');
-  input.disabled=running;
-  sendBtn.disabled=running;
-  sendBtn.style.display=running?'none':'inline-block';
-  stopBtn.style.display=running?'inline-block':'none';
+  // 输入框始终保持可用，用户可随时发言
+  input.disabled=false;
+  sendBtn.disabled=false;
+  if(running){
+    sendBtn.textContent='💬 发送反馈';
+    sendBtn.style.background='#f59e0b';
+    stopBtn.style.display='inline-block';
+  }else{
+    sendBtn.textContent='启动工作流';
+    sendBtn.style.background='';
+    stopBtn.style.display='none';
+  }
   if(!running&&heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null}
+}
+
+// 编程协作：运行时发反馈，未运行时启动工作流
+function wfSendOrStart(){
+  const input=document.getElementById('input-workflow');
+  const msg=input.value.trim();
+  if(!msg)return;
+  if(workflowRunning){
+    wfSendFeedback(msg);
+    input.value='';
+  }else{
+    startWorkflow();
+  }
+}
+
+// 编程协作：发送用户反馈到后端
+async function wfSendFeedback(msg){
+  const box=document.getElementById('chat-workflow');
+  box.insertAdjacentHTML('beforeend',userHtml(msg));
+  scroll(box);
+  if(!currentWfSessionId){
+    box.insertAdjacentHTML('beforeend',sysHtml('⏳ 工作流尚未启动，反馈将在启动后生效'));
+    scroll(box);
+    return;
+  }
+  try{
+    const resp=await fetch('/api/project/user-message',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session_id:currentWfSessionId,message:msg})
+    });
+    const data=await resp.json();
+    if(data.success){
+      box.insertAdjacentHTML('beforeend',sysHtml('📨 反馈已注入，将在下一轮 Agent 交互中生效'));
+    }else{
+      box.insertAdjacentHTML('beforeend',sysHtml('⚠ 反馈发送失败: '+(data.error||'')));
+    }
+  }catch(e){
+    box.insertAdjacentHTML('beforeend',sysHtml('⚠ 反馈发送失败: '+e.message));
+  }
+  scroll(box);
 }
 
 function stopWorkflow(){
@@ -473,7 +531,19 @@ async function startWorkflow(){
             wfPulseEl();
             scroll(box);
           }else if(phase==='heartbeat'){
-            // 心跳，确认服务还在运行 — 不渲染任何东西
+            // 心跳 — 不渲染
+          }else if(phase==='ask_user'){
+            // Agent 有问题需要用户确认
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',
+              '<div class="msg msg-system"><div class="bubble b-s" style="background:#fffbeb;border-color:#fde68a;color:#92400e;max-width:80%;text-align:left">'+md(d.message||'')+'</div></div>');
+            scroll(box);
+          }else if(phase==='user_feedback_received'){
+            // 静默
+          }else if(phase==='agent_error'){
+            wfPulseRemove();
+            box.insertAdjacentHTML('beforeend',sysHtml(d.message||''));
+            scroll(box);
           }else if(phase==='phase1_start'||phase==='phase2_start'||phase==='phase3_start'||phase==='phase4_start'||phase==='iteration_start'){
             wfPulseRemove();
             box.insertAdjacentHTML('beforeend',sysHtml(d.message||phase));
@@ -501,6 +571,7 @@ async function startWorkflow(){
             scroll(box);
           }else if(phase==='completed'){
             wfPulseRemove();
+            if(d.session_id)currentWfSessionId=d.session_id;
             let summaryHtml='🎉 全部工作流完成！';
             if(d.summary){
               const s=d.summary;
