@@ -33,6 +33,67 @@ MAX_MESSAGE_LENGTH = 10000
 MAX_TASK_LENGTH = 5000
 VALID_AGENTS = ("claude", "glm")
 
+
+# ──────────────────────────────────────────────
+#  输入验证与清理
+# ──────────────────────────────────────────────
+
+import html
+from typing import Optional
+
+def sanitize_user_input(text: str) -> str:
+    """清理用户输入，防止 XSS 和注入攻击"""
+    if not text:
+        return ""
+
+    # HTML 转义
+    text = html.escape(text)
+
+    # 检测危险模式
+    dangerous_patterns = [
+        r'<script[^>]*>.*?</script>',
+        r'javascript:',
+        r'on\w+\s*=',
+        r'eval\s*\(',
+        r'expression\s*\(',
+    ]
+
+    import re
+    for pattern in dangerous_patterns:
+        if re.search(pattern, text, re.IGNORECASE):
+            raise ValueError(f"检测到潜在的安全风险模式")
+
+    return text
+
+
+def validate_input(data: dict, required_fields: list, max_lengths: dict = None) -> Optional[tuple]:
+    """
+    验证输入数据
+
+    Args:
+        data: 请求数据
+        required_fields: 必需字段列表
+        max_lengths: 字段最大长度字典 {field: max_length}
+
+    Returns:
+        None 如果验证通过，否则返回 (error_message, status_code)
+    """
+    if not data:
+        return ("invalid request", 400)
+
+    # 检查必需字段
+    for field in required_fields:
+        if field not in data or not str(data[field]).strip():
+            return (f"missing or empty field: {field}", 400)
+
+    # 检查长度限制
+    if max_lengths:
+        for field, max_len in max_lengths.items():
+            if field in data and len(str(data[field])) > max_len:
+                return (f"{field} too long (max {max_len} chars)", 400)
+
+    return None
+
 # ──────────────────────────────────────────────
 #  启动验证与配置
 # ──────────────────────────────────────────────
@@ -430,7 +491,6 @@ def chat():
     _register_abort(req_id)
 
     def generate():
-        a = _get_agent(agent)
         q = []
         done_flag = threading.Event()
         streamed = [False]
@@ -441,9 +501,18 @@ def chat():
 
         def run_invoke():
             try:
-                result = _run_async(a.invoke(message, session_id=session_id, on_chunk=on_chunk))
-                if isinstance(result, str) and not streamed[0]:
-                    q.append(result)
+                caller = agent_pool.get(agent)
+                if not caller:
+                    q.append(None)
+                    q.append(f"Agent '{agent}' not found")
+                    return
+                result = _run_async(caller.call(message, streaming=(on_chunk is not None), on_chunk=on_chunk))
+                if result.success:
+                    if isinstance(result.content, str) and not streamed[0]:
+                        q.append(result.content)
+                else:
+                    q.append(None)
+                    q.append(result.error or "Agent call failed")
             except Exception as e:
                 q.append(None)
                 q.append(str(e))
@@ -511,7 +580,7 @@ def delegate():
             return
 
         yield json.dumps({"step": "analyze", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        c_resp = _call_direct(from_agent, prompt, session_id)
+        c_resp = _run_async(_call_direct(from_agent, prompt, session_id))
         if c_resp.startswith("[Error]"):
             yield json.dumps({"step": "analyze", "agent": from_agent, "status": "error", "data": c_resp}, ensure_ascii=False) + "\n"
             return
@@ -526,7 +595,7 @@ def delegate():
         delegated_task = m.group(1).strip() if m else c_resp
 
         yield json.dumps({"step": "execute", "agent": target_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        g_resp = _call_direct(target_agent, f"{from_name} Agent 委派给你以下任务，请认真执行：\n\n{delegated_task}\n\n请给出详细完整的回答。", session_id)
+        g_resp = _run_async(_call_direct(target_agent, f"{from_name} Agent 委派给你以下任务，请认真执行：\n\n{delegated_task}\n\n请给出详细完整的回答。", session_id))
         if g_resp.startswith("[Error]"):
             yield json.dumps({"step": "execute", "agent": target_agent, "status": "error", "data": g_resp}, ensure_ascii=False) + "\n"
             return
@@ -538,7 +607,7 @@ def delegate():
             return
 
         yield json.dumps({"step": "summary", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        summary = _call_direct(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。", session_id)
+        summary = _run_async(_call_direct(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。", session_id))
         if summary.startswith("[Error]"):
             yield json.dumps({"step": "summary", "agent": from_agent, "status": "error", "data": summary}, ensure_ascii=False) + "\n"
             return
@@ -652,163 +721,243 @@ def collab():
 
 
 # ──────────────────────────────────────────────
-#  编程协作场景 API (Programming Collaboration)
+#  编程协作工作流 API (Programming Collaboration Workflow)
 # ──────────────────────────────────────────────
 
-@app.route("/api/project/analyze", methods=["POST"])
-def project_analyze():
-    """场景1: 项目需求分析与技术选型"""
-    data = request.json
-    requirements = data.get("requirements", "")
+from agents.programming_workflow import ProgrammingWorkflow, WorkflowSession
+from dataclasses import asdict
 
-    if not requirements or len(requirements) > MAX_TASK_LENGTH:
-        return jsonify({"error": "需求描述无效或过长"}), 400
+# 工作流会话存储（线程安全，LRU 淘汰）
+MAX_WORKFLOW_SESSIONS = 64
+_wf_sessions_lock = threading.Lock()
+_workflow_sessions: dict = {}
 
+
+def _serialize_session(session: WorkflowSession) -> dict:
+    """将 WorkflowSession 序列化为 JSON 安全的字典"""
     try:
-        # 1. Claude 分析需求
-        claude_analysis = _run_async(claude_agent.invoke(
-            f"作为架构师，分析以下项目需求，提出技术方案（包括技术栈、架构设计、模块划分）：\n\n{requirements}",
-            session_id="project_analyze"
-        ))
-
-        # 2. GLM 补充建议
-        glm_suggestion = _run_async(glm_agent.invoke(
-            f"基于以下技术方案，补充中文技术生态的建议（如国内可用的替代方案、部署建议等）：\n\nClaude的技术方案：\n{claude_analysis}",
-            session_id="project_analyze"
-        ))
-
-        # 3. Claude 总结
-        summary = _run_async(claude_agent.invoke(
-            f"总结最终的技术选型建议：\n\nClaude方案：\n{claude_analysis}\n\nGLM建议：\n{glm_suggestion}",
-            session_id="project_analyze"
-        ))
-
-        return jsonify({
-            "success": True,
-            "analysis": claude_analysis,
-            "suggestion": glm_suggestion,
-            "summary": summary
-        })
-    except Exception as e:
-        logger.error(f"项目分析失败: {type(e).__name__}: {e}")
-        return jsonify({"error": f"分析失败: {type(e).__name__}"}), 500
-
-
-@app.route("/api/project/breakdown", methods=["POST"])
-def project_breakdown():
-    """场景2: 任务分解与分工"""
-    data = request.json
-    tech_plan = data.get("tech_plan", "")
-    project_name = data.get("project_name", "未命名项目")
-
-    if not tech_plan or len(tech_plan) > MAX_TASK_LENGTH:
-        return jsonify({"error": "技术方案无效或过长"}), 400
-
-    try:
-        # 1. Claude 分解任务
-        tasks = _run_async(claude_agent.invoke(
-            f"将以下技术方案分解为具体任务，定义模块接口和依赖关系：\n\n{tech_plan}\n\n"
-            "要求：\n1. 每个任务包含：任务ID、标题、描述、依赖关系\n2. 定义清晰的模块接口\n3. 按优先级排序",
-            session_id="project_breakdown"
-        ))
-
-        # 2. GLM 评估
-        evaluation = _run_async(glm_agent.invoke(
-            f"为以下任务分配优先级（P0/P1/P2）和评估工作量（小时）：\n\n{tasks}",
-            session_id="project_breakdown"
-        ))
-
-        # 3. 保存任务清单
-        project_id = str(uuid.uuid4())[:8]
-        project_dir = f"projects/{project_id}"
-
-        # 使用文件操作工具保存
-        from agents.tools import write_file
-        task_data = {
-            "project_id": project_id,
-            "project_name": project_name,
-            "tech_plan": tech_plan,
-            "tasks": tasks,
-            "evaluation": evaluation,
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "status": "planning"
+        return asdict(session)
+    except Exception:
+        return {
+            "session_id": session.session_id,
+            "user_request": session.user_request,
+            "status": session.status,
+            "error": session.error,
         }
 
-        _run_async(write_file(
-            f"{project_dir}/project.json",
-            json.dumps(task_data, ensure_ascii=False, indent=2)
-        ))
 
-        return jsonify({
-            "success": True,
-            "project_id": project_id,
-            "project_name": project_name,
-            "tasks": tasks,
-            "evaluation": evaluation
-        })
-    except Exception as e:
-        logger.error(f"任务分解失败: {type(e).__name__}: {e}")
-        return jsonify({"error": f"分解失败: {type(e).__name__}"}), 500
+@app.route("/api/project/start", methods=["POST"])
+def project_start():
+    """
+    启动完整编程协作工作流（4阶段，流式进度推送）
 
-
-@app.route("/api/project/implement", methods=["POST"])
-def project_implement():
-    """场景3: 代码实现与审查"""
+    阶段:
+      1. 共同理解用户需求 (phase1)
+      2. 讨论技术选型 (phase2)
+      3. 职责任务和分工 (phase3)
+      4. 多轮迭代实现 (phase4)
+    """
     data = request.json
-    task_description = data.get("task", "")
-    project_id = data.get("project_id", "")
-    file_name = data.get("file_name", "main.py")
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
 
-    if not task_description or len(task_description) > MAX_TASK_LENGTH:
-        return jsonify({"error": "任务描述无效或过长"}), 400
+    requirements = data.get("requirements", "")
+    req_id = data.get("req_id", "")
 
-    if not project_id:
-        return jsonify({"error": "缺少 project_id"}), 400
+    if not requirements.strip():
+        return jsonify({"error": "需求不能为空"}), 400
+    if len(requirements) > MAX_TASK_LENGTH:
+        return jsonify({"error": f"需求描述过长 (max {MAX_TASK_LENGTH} chars)"}), 400
 
-    try:
-        # 1. Claude 实现代码
-        code = _run_async(claude_agent.invoke(
-            f"实现以下任务的代码：\n\n{task_description}\n\n"
-            "要求：\n1. 包含完整的函数、类定义\n2. 添加中文注释\n3. 包含类型注解\n4. 遵循PEP 8规范",
-            session_id=f"implement_{project_id}"
-        ))
+    _register_abort(req_id)
 
-        # 2. GLM 代码审查
-        review = _run_async(glm_agent.invoke(
-            f"审查以下代码，指出问题和改进建议：\n\n```python\n{code}\n```\n\n"
-            "审查要点：\n1. 逻辑正确性\n2. 安全性\n3. 性能\n4. 代码风格",
-            session_id=f"review_{project_id}"
-        ))
+    def generate():
+        progress_q = []
+        done_flag = threading.Event()
+        error_holder = [None]
 
-        # 3. 如果有问题，Claude 修复
-        final_code = code
-        if any(keyword in review for keyword in ["问题", "错误", "建议修改", "需要改进"]):
-            fixed_code = _run_async(claude_agent.invoke(
-                f"根据审查意见修复代码：\n\n原代码：\n```python\n{code}\n```\n\n审查意见：\n{review}",
-                session_id=f"fix_{project_id}"
-            ))
-            final_code = fixed_code
+        def on_progress(phase_key: str, message: str):
+            progress_q.append({"phase": phase_key, "message": message})
 
-        # 4. 保存代码文件
-        from agents.tools import write_file
-        file_path = f"projects/{project_id}/src/{file_name}"
-        save_result = _run_async(write_file(file_path, final_code))
+        def run_workflow():
+            try:
+                workflow = ProgrammingWorkflow(agent_pool)
+                session = _run_async(
+                    workflow.run_full_workflow(requirements, on_progress=on_progress),
+                    timeout=600  # 10 分钟总超时
+                )
+                with _wf_sessions_lock:
+                    # LRU 淘汰
+                    if len(_workflow_sessions) >= MAX_WORKFLOW_SESSIONS:
+                        oldest_key = next(iter(_workflow_sessions))
+                        del _workflow_sessions[oldest_key]
+                    _workflow_sessions[session.session_id] = session
+                progress_q.append({"phase": "completed", "session_id": session.session_id})
+            except Exception as e:
+                error_holder[0] = f"{type(e).__name__}: {e}"
+                progress_q.append({"phase": "error", "message": error_holder[0]})
+            finally:
+                done_flag.set()
 
-        return jsonify({
-            "success": True,
-            "code": final_code,
-            "review": review,
-            "file_path": file_path,
-            "save_result": save_result
-        })
-    except Exception as e:
-        logger.error(f"代码实现失败: {type(e).__name__}: {e}")
-        return jsonify({"error": f"实现失败: {type(e).__name__}"}), 500
+        t = threading.Thread(target=run_workflow, daemon=True)
+        t.start()
+
+        while not done_flag.is_set() or progress_q:
+            if _is_aborted(req_id):
+                _remove_abort(req_id)
+                yield json.dumps({"phase": "aborted"}, ensure_ascii=False) + "\n"
+                return
+
+            if progress_q:
+                item = progress_q.pop(0)
+                if item.get("phase") == "error":
+                    yield json.dumps({"phase": "error", "message": item["message"]}, ensure_ascii=False) + "\n"
+                    return
+                elif item.get("phase") == "completed":
+                    session_id = item.get("session_id", "")
+                    session = _workflow_sessions.get(session_id)
+                    result = {"phase": "completed", "session_id": session_id}
+                    if session:
+                        result["summary"] = {
+                            "prd_generated": bool(session.prd),
+                            "tech_decision_made": bool(session.tech_decision),
+                            "tasks_defined": len(session.task_list) > 0 or bool(session.responsibility_map),
+                            "iterations": session.iteration_count,
+                            "quality_score": session.quality_score,
+                        }
+                    yield json.dumps(result, ensure_ascii=False) + "\n"
+                else:
+                    yield json.dumps(item, ensure_ascii=False) + "\n"
+            else:
+                time.sleep(0.1)
+
+        _remove_abort(req_id)
+
+    return Response(generate(), mimetype="text/event-stream")
+
+
+@app.route("/api/project/phase/<phase_name>", methods=["POST"])
+def project_run_phase(phase_name):
+    """
+    单独运行某个阶段（支持断点续跑）
+
+    phase_name: phase1 / phase2 / phase3 / phase4
+    """
+    valid_phases = ("phase1", "phase2", "phase3", "phase4")
+    if phase_name not in valid_phases:
+        return jsonify({"error": f"无效阶段: {phase_name}，可选: {valid_phases}"}), 400
+
+    data = request.json
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
+
+    # 从已有会话恢复，或创建新会话
+    session_id = data.get("session_id", "")
+    requirements = data.get("requirements", "")
+
+    session = None
+    with _wf_sessions_lock:
+        if session_id and session_id in _workflow_sessions:
+            session = _workflow_sessions[session_id]
+    if session is None and requirements:
+        session = WorkflowSession(
+            session_id=session_id or f"wf_{uuid.uuid4().hex[:8]}",
+            user_request=requirements,
+            created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            updated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        with _wf_sessions_lock:
+            _workflow_sessions[session.session_id] = session
+    else:
+        return jsonify({"error": "需要 session_id 或 requirements"}), 400
+
+    req_id = data.get("req_id", "")
+    _register_abort(req_id)
+
+    def generate():
+        progress_q = []
+        done_flag = threading.Event()
+        error_holder = [None]
+
+        def on_progress(phase_key: str, message: str):
+            progress_q.append({"phase": phase_key, "message": message})
+
+        phase_methods = {
+            "phase1": "phase1_understand_requirements",
+            "phase2": "phase2_discuss_tech_stack",
+            "phase3": "phase3_assign_responsibilities",
+            "phase4": "phase4_iterative_development",
+        }
+
+        def run_phase():
+            try:
+                workflow = ProgrammingWorkflow(agent_pool)
+                method_name = phase_methods[phase_name]
+                _run_async(
+                    getattr(workflow, method_name)(session, on_progress=on_progress),
+                    timeout=300
+                )
+                progress_q.append({"phase": "phase_done", "phase_name": phase_name})
+            except Exception as e:
+                error_holder[0] = f"{type(e).__name__}: {e}"
+                progress_q.append({"phase": "error", "message": error_holder[0]})
+            finally:
+                done_flag.set()
+
+        t = threading.Thread(target=run_phase, daemon=True)
+        t.start()
+
+        while not done_flag.is_set() or progress_q:
+            if _is_aborted(req_id):
+                _remove_abort(req_id)
+                yield json.dumps({"phase": "aborted"}, ensure_ascii=False) + "\n"
+                return
+
+            if progress_q:
+                item = progress_q.pop(0)
+                if item.get("phase") == "error":
+                    yield json.dumps(item, ensure_ascii=False) + "\n"
+                    return
+                elif item.get("phase") == "phase_done":
+                    # 返回该阶段的结果摘要
+                    result_map = {
+                        "phase1": {"prd": session.prd[:2000] if session.prd else ""},
+                        "phase2": {"tech_decision": session.tech_decision[:2000] if session.tech_decision else "",
+                                    "discussion_rounds": len(session.discussion_rounds)},
+                        "phase3": {"task_count": len(session.task_list),
+                                    "responsibility_map": session.responsibility_map[:2000] if session.responsibility_map else ""},
+                        "phase4": {"iterations": session.iteration_count,
+                                    "quality_score": session.quality_score},
+                    }
+                    yield json.dumps({
+                        **item,
+                        "session_id": session.session_id,
+                        "results": result_map.get(phase_name, {}),
+                    }, ensure_ascii=False) + "\n"
+                else:
+                    yield json.dumps(item, ensure_ascii=False) + "\n"
+            else:
+                time.sleep(0.1)
+
+        _remove_abort(req_id)
+
+    return Response(generate(), mimetype="text/event-stream")
 
 
 @app.route("/api/project/status/<project_id>", methods=["GET"])
 def project_status(project_id):
-    """查询项目状态"""
+    """查询工作流会话状态"""
+    # 先查内存中的工作流会话
+    with _wf_sessions_lock:
+        session = _workflow_sessions.get(project_id)
+    if session:
+        return jsonify({
+            "success": True,
+            "source": "workflow",
+            "session": _serialize_session(session),
+        })
+
+    # 兼容旧的文件存储
     try:
         from agents.tools import read_file
         project_file = f"projects/{project_id}/project.json"
@@ -817,11 +966,10 @@ def project_status(project_id):
         if "文件不存在" in content or "安全检查未通过" in content:
             return jsonify({"error": "项目不存在"}), 404
 
-        # 提取 JSON 内容（去除文件信息前缀）
         json_start = content.find("{")
         if json_start != -1:
             project_data = json.loads(content[json_start:])
-            return jsonify({"success": True, "project": project_data})
+            return jsonify({"success": True, "source": "file", "project": project_data})
         else:
             return jsonify({"error": "项目数据格式错误"}), 500
     except Exception as e:

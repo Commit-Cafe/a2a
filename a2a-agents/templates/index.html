@@ -28,7 +28,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 .nav-btn:hover{background:var(--g100);color:var(--g800)}
 .nav-btn.active{background:var(--blue-bg);color:var(--blue);font-weight:600}
 .nav-btn .dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
-.dot-c{background:var(--purple)}.dot-g{background:var(--cyan)}.dot-cg{background:linear-gradient(135deg,var(--purple),var(--cyan))}
+.dot-c{background:var(--purple)}.dot-g{background:var(--cyan)}.dot-cg{background:linear-gradient(135deg,var(--purple),var(--cyan))}.dot-w{background:linear-gradient(135deg,#f59e0b,#10b981)}
 .sidebar-footer{padding:12px 16px;border-top:1px solid var(--g100);font-size:11px;color:var(--g400);line-height:1.5}
 .main{flex:1;display:flex;flex-direction:column;background:var(--white);min-width:0}
 .page{display:none;flex:1;flex-direction:column;min-height:0}
@@ -106,8 +106,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
       <button class="nav-btn active" data-page="claude" onclick="switchPage('claude')"><span class="dot dot-c"></span> Claude 对话</button>
       <button class="nav-btn" data-page="glm" onclick="switchPage('glm')"><span class="dot dot-g"></span> GLM-5.1 对话</button>
       <button class="nav-btn" data-page="collab" onclick="switchPage('collab')"><span class="dot dot-cg"></span> 协作空间</button>
+      <button class="nav-btn" data-page="workflow" onclick="switchPage('workflow')"><span class="dot dot-w"></span> 编程协作</button>
     </div>
-    <div class="sidebar-footer">A2A SDK 1.0 · Flask<br>Claude + GLM-5.1<br>🛠 天气 · GitHub · 搜索 · 代码</div>
+    <div class="sidebar-footer">A2A SDK 1.0 · Flask<br>Claude + GLM-5.1<br>🛠 天气 · GitHub · 搜索 · 代码 · 工作流</div>
   </div>
   <div class="main">
     <div class="page active" id="page-claude">
@@ -135,6 +136,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
         <input id="input-collab" placeholder="输入话题发起协作讨论..." autocomplete="off" onkeydown="if(event.key==='Enter')sendCollab()">
         <button class="stop-btn" id="stop-collab" onclick="stopChat('collab')">⏹ 停止</button>
         <button class="send-btn" id="send-collab" onclick="sendCollab()">讨论</button>
+      </div>
+    </div>
+    <div class="page" id="page-workflow">
+      <div class="page-header"><h2>🚀 编程协作工作流</h2><p>4阶段协作：需求理解 → 技术讨论 → 任务分工 → 迭代实现</p></div>
+      <div class="chat-box" id="chat-workflow"><div class="empty"><div class="empty-icon">🚀</div><div class="empty-text">输入项目需求，启动完整协作工作流</div><div class="empty-hint">Claude + GLM-5.1 将共同完成：<br>1️⃣ 需求分析 · 2️⃣ 技术选型讨论 · 3️⃣ 任务分工 · 4️⃣ 迭代开发<br>试试 "开发一个在线待办事项应用"</div></div></div>
+      <div class="input-row">
+        <input id="input-workflow" placeholder="描述你的项目需求..." autocomplete="off" onkeydown="if(event.key==='Enter')startWorkflow()">
+        <button class="stop-btn" id="stop-workflow" onclick="stopWorkflow()">⏹ 停止</button>
+        <button class="send-btn" id="send-workflow" onclick="startWorkflow()">启动工作流</button>
       </div>
     </div>
   </div>
@@ -358,6 +368,145 @@ async function runCollab(topic,maxRounds=3){
   finally{setSending('collab',false);delete currentControllers['collab']}
 }
 document.getElementById('input-claude').focus();
+
+// ── 编程协作工作流 ──
+let workflowRunning=false;
+let workflowController=null;
+
+function setWorkflowRunning(running){
+  workflowRunning=running;
+  const input=document.getElementById('input-workflow');
+  const sendBtn=document.getElementById('send-workflow');
+  const stopBtn=document.getElementById('stop-workflow');
+  input.disabled=running;
+  sendBtn.disabled=running;
+  sendBtn.style.display=running?'none':'inline-block';
+  stopBtn.style.display=running?'inline-block':'none';
+}
+
+function stopWorkflow(){
+  if(workflowController){workflowController.abort();workflowController=null}
+  removeThinking();
+  setWorkflowRunning(false);
+}
+
+function phaseLabel(phase){
+  const labels={
+    'phase1_start':'🚀 阶段1: 共同理解用户需求',
+    'phase1_claude':'  📝 Claude 正在分析需求...',
+    'phase1_glm':'  📝 GLM 正在补充中文生态视角...',
+    'phase1_synthesis':'  📝 Claude 正在综合生成 PRD...',
+    'phase1_done':'✅ 阶段1完成：PRD 已生成',
+    'phase2_start':'🚀 阶段2: 讨论技术选型',
+    'phase2_claude_proposal':'  🛠 Claude 正在提出候选技术方案...',
+    'phase2_discuss':'  🛠 技术选型讨论中...',
+    'phase2_consensus':'  🛠 达成共识！',
+    'phase2_decision':'  🛠 正在生成最终技术决策...',
+    'phase2_done':'✅ 阶段2完成：技术选型已确定',
+    'phase3_start':'🚀 阶段3: 任务分工',
+    'phase3_breakdown':'  📋 Claude 正在拆解任务...',
+    'phase3_evaluate':'  📋 GLM 正在评估工作量...',
+    'phase3_assign':'  📋 Claude 正在分配职责...',
+    'phase3_done':'✅ 阶段3完成：任务分工已确定',
+    'phase4_start':'🚀 阶段4: 迭代实现',
+    'phase4_iter':'  💻 开始新一轮迭代...',
+    'phase4_implement':'  💻 GLM 正在实现代码...',
+    'phase4_review':'  💻 Claude 正在审查代码...',
+    'phase4_score':'  💻 代码审查评分完成',
+    'phase4_pass':'  💻 代码质量达标！',
+    'phase4_fix':'  💻 代码需要修复，进入下一轮...',
+    'phase4_max_iter':'  💻 已达最大迭代轮次',
+    'phase4_summary':'  💻 正在生成最终总结...',
+    'phase4_done':'✅ 阶段4完成：项目开发完成',
+    'completed':'🎉 全部工作流完成！',
+    'error':'❌ 工作流出错',
+    'aborted':'⏹ 已停止',
+  };
+  return labels[phase]||phase;
+}
+
+async function startWorkflow(){
+  const input=document.getElementById('input-workflow');
+  const msg=input.value.trim();
+  if(!msg)return;
+  input.value='';
+  clearEmpty('workflow');
+  const box=document.getElementById('chat-workflow');
+  box.insertAdjacentHTML('beforeend',userHtml(msg));
+  box.insertAdjacentHTML('beforeend',sysHtml('🚀 启动编程协作工作流...'));
+  scroll(box);
+  setWorkflowRunning(true);
+
+  const reqId=genReqId();
+  workflowController=new AbortController();
+
+  try{
+    const resp=await fetch('/api/project/start',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({requirements:msg,req_id:reqId}),
+      signal:workflowController.signal
+    });
+
+    const reader=resp.body.getReader();
+    const decoder=new TextDecoder();
+    let buffer='';
+
+    while(true){
+      const{done,value}=await reader.read();
+      if(done)break;
+      buffer+=decoder.decode(value,{stream:true});
+      const lines=buffer.split('\n');
+      buffer=lines.pop();
+
+      for(const line of lines){
+        if(!line.trim())continue;
+        try{
+          const d=JSON.parse(line);
+          const label=phaseLabel(d.phase||'');
+
+          if(d.phase==='completed'){
+            box.insertAdjacentHTML('beforeend',sysHtml(label));
+            if(d.summary){
+              const s=d.summary;
+              box.insertAdjacentHTML('beforeend',sysHtml(
+                `📊 工作流总结: PRD=${s.prd_generated?'✅':'❌'} | 技术方案=${s.tech_decision_made?'✅':'❌'} | 任务=${s.tasks_defined?'✅':'❌'} | 迭代${s.iterations}轮 | 质量分${s.quality_score}/10`
+              ));
+            }
+            scroll(box);
+          }else if(d.phase==='error'){
+            box.insertAdjacentHTML('beforeend',errHtml(d.message||'未知错误'));
+            scroll(box);
+          }else if(d.phase==='aborted'){
+            box.insertAdjacentHTML('beforeend',sysHtml(label));
+            scroll(box);
+          }else if(d.phase){
+            // 阶段进度更新
+            if(d.phase.endsWith('_done')){
+              box.insertAdjacentHTML('beforeend',sysHtml(label));
+              box.insertAdjacentHTML('beforeend',arrowHtml('▼'));
+            }else if(d.phase.includes('claude')){
+              box.insertAdjacentHTML('beforeend',claudeHtml(label));
+            }else if(d.phase.includes('glm')){
+              box.insertAdjacentHTML('beforeend',glmHtml(label));
+            }else{
+              box.insertAdjacentHTML('beforeend',sysHtml(label));
+            }
+            scroll(box);
+          }
+        }catch(e){}
+      }
+    }
+  }catch(e){
+    if(e.name!=='AbortError'){
+      box.insertAdjacentHTML('beforeend',errHtml(e.message));
+      scroll(box);
+    }
+  }finally{
+    setWorkflowRunning(false);
+    workflowController=null;
+  }
+}
 </script>
 </body>
 </html>
