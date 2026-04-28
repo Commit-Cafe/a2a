@@ -50,6 +50,63 @@ def _save_file(session_id: str, filename: str, content: str) -> str:
 
 
 # ──────────────────────────────────────────────
+#  用户消息通道 — 线程安全队列
+# ──────────────────────────────────────────────
+
+class UserMessageChannel:
+    """
+    工作流运行期间，用户可以随时发消息介入。
+    工作流线程在每次 Agent 调用前后检查此队列。
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._messages: List[Dict[str, str]] = []
+
+    def push(self, message: str):
+        with self._lock:
+            self._messages.append({
+                "content": message,
+                "timestamp": datetime.now().isoformat(),
+            })
+
+    def drain(self) -> List[Dict[str, str]]:
+        with self._lock:
+            msgs = self._messages[:]
+            self._messages.clear()
+            return msgs
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return len(self._messages) > 0
+
+    def format_pending(self) -> str:
+        msgs = self.drain()
+        if not msgs:
+            return ""
+        lines = ["【用户最新反馈】"]
+        for m in msgs:
+            lines.append(f"用户说：{m['content']}")
+        lines.append("请在你的分析/讨论中考虑用户的以上反馈。")
+        return "\n".join(lines)
+
+
+# 全局通道注册表: session_id -> UserMessageChannel
+_user_channels_lock = threading.Lock()
+_user_channels: Dict[str, UserMessageChannel] = {}
+
+
+def get_user_channel(session_id: str) -> UserMessageChannel:
+    with _user_channels_lock:
+        if session_id not in _user_channels:
+            _user_channels[session_id] = UserMessageChannel()
+        return _user_channels[session_id]
+
+
+def push_user_message(session_id: str, message: str):
+    get_user_channel(session_id).push(message)
+
+
+# ──────────────────────────────────────────────
 #  数据结构
 # ──────────────────────────────────────────────
 

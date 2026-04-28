@@ -635,6 +635,10 @@ def collab():
 
     _register_abort(req_id)
 
+    # 初始化用户消息通道
+    collab_channel_id = f"collab-{session_id}"
+    _ = get_user_channel(collab_channel_id)  # 确保通道存在
+
     def generate():
         round_num = 0
         last_claude = ""
@@ -647,6 +651,11 @@ def collab():
                 yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
                 _remove_abort(req_id)
                 return
+
+            # 检查用户是否有插话
+            user_fb = get_user_channel(collab_channel_id).format_pending()
+            if user_fb:
+                yield json.dumps({"step": "user_feedback", "data": user_fb}, ensure_ascii=False) + "\n"
 
             is_claude_turn = (round_num % 2 == 0)
             current_agent = "claude" if is_claude_turn else "glm"
@@ -662,7 +671,6 @@ def collab():
                 prev_text = last_glm if is_claude_turn else last_claude
 
                 if is_final_round:
-                    # 最后一轮，要求进行总结
                     prompt = (
                         f"关于「{topic}」的讨论：\n"
                         f"{prev_name}说：{prev_text}\n\n"
@@ -674,6 +682,10 @@ def collab():
                         f"{prev_name}说：{prev_text}\n\n"
                         f"请基于以上观点继续讨论，补充新角度或反驳对方观点。"
                     )
+
+            # 注入用户反馈
+            if user_fb:
+                prompt += f"\n\n{user_fb}"
 
             yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "running", "round": round_num + 1}, ensure_ascii=False) + "\n"
 
@@ -724,7 +736,10 @@ def collab():
 #  编程协作工作流 API (Programming Collaboration Workflow)
 # ──────────────────────────────────────────────
 
-from agents.programming_workflow import ProgrammingWorkflow, WorkflowSession, WORKSPACE_BASE
+from agents.programming_workflow import (
+    ProgrammingWorkflow, WorkflowSession, WORKSPACE_BASE,
+    push_user_message, get_user_channel,
+)
 from dataclasses import asdict
 
 # 工作流会话存储（线程安全，LRU 淘汰）
@@ -755,6 +770,41 @@ def _run_workflow_in_thread(coro, progress_q, done_flag):
     finally:
         loop.close()
         done_flag.set()
+
+
+@app.route("/api/project/user-message", methods=["POST"])
+def project_user_message():
+    """工作流运行期间，用户发送消息注入到当前工作流"""
+    data = request.json
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
+
+    session_id = data.get("session_id", "")
+    message = data.get("message", "")
+
+    if not message.strip():
+        return jsonify({"error": "消息不能为空"}), 400
+    if len(message) > MAX_MESSAGE_LENGTH:
+        return jsonify({"error": f"消息过长 (max {MAX_MESSAGE_LENGTH} chars)"}), 400
+
+    push_user_message(session_id, message)
+    logger.info(f"用户反馈已注入工作流 {session_id}: {message[:50]}...")
+
+    return jsonify({"success": True, "message": "反馈已注入，将在下一轮 Agent 交互中生效"})
+
+
+@app.route("/api/collab/user-message", methods=["POST"])
+def collab_user_message():
+    """协作空间中用户插话"""
+    data = request.json
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
+    message = data.get("message", "")
+    collab_id = data.get("collab_id", "default")
+    if not message.strip():
+        return jsonify({"error": "消息不能为空"}), 400
+    push_user_message(f"collab-{collab_id}", message)
+    return jsonify({"success": True})
 
 
 @app.route("/api/project/start", methods=["POST"])
