@@ -1,0 +1,37 @@
+{
+  "session_id": "test_verify",
+  "collected_at": "2026-04-28T15:24:03.532389",
+  "total_files": 5,
+  "files": [
+    {
+      "agent": "glm",
+      "path": "todo-app.html",
+      "size": 16528,
+      "workspace_path": "workspace/test_verify/products/glm/todo-app.html"
+    },
+    {
+      "agent": "glm",
+      "path": "docs\\CODE_REVIEW.md",
+      "size": 4787,
+      "workspace_path": "workspace/test_verify/products/glm/docs\\CODE_REVIEW.md"
+    },
+    {
+      "agent": "glm",
+      "path": "docs\\PROJECT_SUMMARY.md",
+      "size": 10037,
+      "workspace_path": "workspace/test_verify/products/glm/docs\\PROJECT_SUMMARY.md"
+    },
+    {
+      "agent": "glm",
+      "path": "snake-game\\snake-game.html",
+      "size": 15209,
+      "workspace_path": "workspace/test_verify/products/glm/snake-game\\snake-game.html"
+    },
+    {
+      "agent": "glm",
+      "path": "todo-app\\todo-app.html",
+      "size": 15700,
+      "workspace_path": "workspace/test_verify/products/glm/todo-app\\todo-app.html"
+    }
+  ]
+}
