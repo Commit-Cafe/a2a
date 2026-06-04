@@ -1,5 +1,23 @@
+.env
 __pycache__/
 *.pyc
-.env
+*.pyo
+*.log
+app.log
+workspace/
 .venv/
-uv.lock
+*.egg-info/
+# NOTE: dist/ is intentionally NOT ignored. The Vue 3 build output is committed
+# to static/dist/ so Flask can serve the bundled UI without an npm install step.
+# (frontend/.gitignore still ignores its own dist/ if Vite ever outputs there.)
+build/
+.pytest_cache/
+.mypy_cache/
+agents/glm_agent/projects/
+
+# 阶段 0+ opencode 集成：运行时生成的 SQLite 与日志
+*.db
+*.db-shm
+*.db-wal
+infra/logs/
+shared-workspace/

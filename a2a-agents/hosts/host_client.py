@@ -1,3 +1,12 @@
+"""
+Host Client — 演示客户端
+
+阶段 -1 改造：
+- 移除 Claude Agent 相关 scene（scene1 中改为 DeepSeek 委派给 GLM）
+- 所有 Agent URL 从 agent_config 单一数据源派生
+- 端口支持环境变量覆盖
+"""
+
 import asyncio
 import os
 import sys
@@ -14,10 +23,20 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
 )
 
+from agents.agent_config import (
+    AGENT_DISPLAY_NAMES,
+    get_env_port,
+    resolve_agent_url,
+)
+
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-CLAUDE_AGENT_URL = f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}"
-GLM_AGENT_URL = f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}"
+GLM_AGENT_URL = resolve_agent_url("glm")
+DEEPSEEK_AGENT_URL = resolve_agent_url("deepseek")
+MINIMAX_AGENT_URL = resolve_agent_url("minimax")
+GLM_DISPLAY = AGENT_DISPLAY_NAMES.get("glm", "GLM-5.1")
+DEEPSEEK_DISPLAY = AGENT_DISPLAY_NAMES.get("deepseek", "DeepSeek")
+MINIMAX_DISPLAY = AGENT_DISPLAY_NAMES.get("minimax", "MiniMax")
 
 HTTP_TIMEOUT = 300.0
 
@@ -52,30 +71,30 @@ async def send_to_agent(base_url: str, text: str, streaming: bool = False):
 
 async def scene1_task_delegation():
     print("\n" + "=" * 60)
-    print("Scene 1: Task Delegation (Claude delegates to GLM)")
+    print(f"Scene 1: Task Delegation ({DEEPSEEK_DISPLAY} delegates to {GLM_DISPLAY})")
     print("=" * 60)
 
-    print("\n--- Step 1: Ask Claude to plan and delegate ---")
+    print("\n--- Step 1: Ask DeepSeek to plan and delegate ---")
     await send_to_agent(
-        CLAUDE_AGENT_URL,
-        "请你作为项目经理，将以下任务拆解并委派给 GLM-5.1 Agent 执行："
+        DEEPSEEK_AGENT_URL,
+        f"请你作为项目经理，将以下任务拆解并委派给 {GLM_DISPLAY} Agent 执行："
         "分析一下人工智能在2025年的三大重要突破。"
-        "请先给出你的任务分析，然后告诉我你会委派什么子任务给 GLM。"
+        f"请先给出你的任务分析，然后告诉我你会委派什么子任务给 {GLM_DISPLAY}。",
     )
 
-    print("\n--- Step 2: Send the delegated task to GLM ---")
+    print(f"\n--- Step 2: Send the delegated task to {GLM_DISPLAY} ---")
     await send_to_agent(
         GLM_AGENT_URL,
         "请分析人工智能在2025年的三大重要突破，"
-        "要求每项突破包含：名称、关键技术、影响领域和未来展望。"
+        "要求每项突破包含：名称、关键技术、影响领域和未来展望。",
     )
 
-    print("\n--- Step 3: Ask Claude to summarize ---")
+    print(f"\n--- Step 3: Ask {DEEPSEEK_DISPLAY} to summarize ---")
     await send_to_agent(
-        CLAUDE_AGENT_URL,
-        "GLM-5.1 Agent 已经完成了分析任务。"
+        DEEPSEEK_AGENT_URL,
+        f"{GLM_DISPLAY} Agent 已经完成了分析任务。"
         "现在请你作为项目经理，对分析结果进行总结和评价，"
-        "并给出下一步建议。"
+        "并给出下一步建议。",
     )
 
 
@@ -87,24 +106,24 @@ async def scene2_multi_turn_dialogue():
     topic = "量子计算与AI的结合"
     print(f"\nTopic: {topic}")
 
-    print("\n--- Round 1: Claude introduces the topic ---")
+    print(f"\n--- Round 1: {DEEPSEEK_DISPLAY} introduces the topic ---")
     await send_to_agent(
-        CLAUDE_AGENT_URL,
-        f"请用2-3句话简要介绍'{topic}'这个话题，抛砖引玉。"
+        DEEPSEEK_AGENT_URL,
+        f"请用2-3句话简要介绍'{topic}'这个话题，抛砖引玉。",
     )
 
-    print("\n--- Round 2: GLM responds and adds perspective ---")
+    print(f"\n--- Round 2: {GLM_DISPLAY} responds and adds perspective ---")
     await send_to_agent(
         GLM_AGENT_URL,
-        f"Claude 刚才介绍了'{topic}'这个话题。请你从中国科研的角度，"
-        f"补充2-3个具体的进展或观点。"
+        f"{DEEPSEEK_DISPLAY} 刚才介绍了'{topic}'这个话题。请你从中国科研的角度，"
+        f"补充2-3个具体的进展或观点。",
     )
 
-    print("\n--- Round 3: Claude synthesizes ---")
+    print(f"\n--- Round 3: {DEEPSEEK_DISPLAY} synthesizes ---")
     await send_to_agent(
-        CLAUDE_AGENT_URL,
+        DEEPSEEK_AGENT_URL,
         f"现在请你综合前面的讨论，对'{topic}'做一个简短的总结，"
-        f"包括挑战和机遇两个方面。"
+        f"包括挑战和机遇两个方面。",
     )
 
 
@@ -113,33 +132,34 @@ async def scene3_info_summary():
     print("Scene 3: Information Retrieval + Summary")
     print("=" * 60)
 
-    print("\n--- Step 1: GLM generates detailed content ---")
+    print(f"\n--- Step 1: {GLM_DISPLAY} generates detailed content ---")
     await send_to_agent(
         GLM_AGENT_URL,
         "请详细列出2024-2025年中国在AI领域的5项重大政策或举措，"
-        "每项包含：政策名称、发布时间、核心内容和预期影响。"
+        "每项包含：政策名称、发布时间、核心内容和预期影响。",
     )
 
-    print("\n--- Step 2: Claude summarizes and provides analysis ---")
+    print(f"\n--- Step 2: {DEEPSEEK_DISPLAY} summarizes and provides analysis ---")
     await send_to_agent(
-        CLAUDE_AGENT_URL,
-        "GLM-5.1 Agent 提供了中国AI政策的详细信息。"
+        DEEPSEEK_AGENT_URL,
+        f"{GLM_DISPLAY} Agent 提供了中国AI政策的详细信息。"
         "请你用简洁的表格形式总结这些政策，"
-        "并从国际竞争的角度分析这些政策的战略意义。"
+        "并从国际竞争的角度分析这些政策的战略意义。",
     )
 
 
 async def interactive_mode():
     print("\n" + "=" * 60)
-    print("Interactive Mode: Chat with Claude or GLM Agent")
+    print("Interactive Mode: Chat with Agents")
     print("=" * 60)
     print("Commands:")
-    print("  /claude <message>  - Chat with Claude Agent")
-    print("  /glm <message>     - Chat with GLM-5.1 Agent")
-    print("  /scene1            - Run Scene 1: Task Delegation")
-    print("  /scene2            - Run Scene 2: Multi-turn Dialogue")
-    print("  /scene3            - Run Scene 3: Info Summary")
-    print("  /quit              - Exit")
+    print(f"  /deepseek <message>  - Chat with {DEEPSEEK_DISPLAY} Agent")
+    print(f"  /glm <message>      - Chat with {GLM_DISPLAY} Agent")
+    print(f"  /minimax <message>  - Chat with {MINIMAX_DISPLAY} Agent")
+    print("  /scene1             - Run Scene 1: Task Delegation")
+    print("  /scene2             - Run Scene 2: Multi-turn Dialogue")
+    print("  /scene3             - Run Scene 3: Info Summary")
+    print("  /quit               - Exit")
 
     while True:
         try:
@@ -156,14 +176,17 @@ async def interactive_mode():
                 await scene2_multi_turn_dialogue()
             elif user_input == "/scene3":
                 await scene3_info_summary()
-            elif user_input.startswith("/claude "):
-                msg = user_input[8:]
-                await send_to_agent(CLAUDE_AGENT_URL, msg)
+            elif user_input.startswith("/deepseek "):
+                msg = user_input[9:]
+                await send_to_agent(DEEPSEEK_AGENT_URL, msg)
             elif user_input.startswith("/glm "):
                 msg = user_input[5:]
                 await send_to_agent(GLM_AGENT_URL, msg)
+            elif user_input.startswith("/minimax "):
+                msg = user_input[8:]
+                await send_to_agent(MINIMAX_AGENT_URL, msg)
             else:
-                print("Unknown command. Use /claude, /glm, /scene1-3, or /quit")
+                print(f"Unknown command. Use /deepseek, /glm, /minimax, /scene1-3, or /quit")
 
         except KeyboardInterrupt:
             print("\nGoodbye!")

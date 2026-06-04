@@ -8,10 +8,28 @@ import time
 import threading
 import uuid
 import atexit
+import queue as _queue_mod
+from typing import Dict, List, Optional
 
 from agents import proto_compat  # noqa: F401
-from agents.claude_agent.agent_executor import ClaudeAgent
+from agents.shared import SecretStr
 from agents.glm_agent.agent_executor import GLMAgent
+from agents.deepseek_agent.agent_executor import DeepSeekAgent
+from agents.minimax_agent.agent_executor import MiniMaxAgent
+from agents.agent_config import (
+    AGENT_META,
+    VALID_AGENTS,
+    DEFAULT_ENABLED,
+    AGENT_DISPLAY_NAMES,
+    DELEGATION_MAP,
+    COLLAB_DEFAULT_PARTICIPANTS,
+    PROGRAMMING_WORKFLOW_ROLES,
+    get_env_port,
+    build_auth_header,
+    resolve_agent_url,
+    to_meta_payload,
+    is_known_agent,
+)
 from config import config
 
 from flask import Flask, request, jsonify, Response
@@ -31,46 +49,14 @@ app.config["TEMPLATES_AUTO_RELOAD"] = True
 # 配置常量
 MAX_MESSAGE_LENGTH = 10000
 MAX_TASK_LENGTH = 5000
-VALID_AGENTS = ("claude", "glm")
+# VALID_AGENTS / _agent_enabled 现从 agents.agent_config 单一数据源派生
+VALID_AGENTS_LOCAL = VALID_AGENTS  # 向后兼容（请优先使用 agents.agent_config）
+_agent_enabled = dict(DEFAULT_ENABLED)
 
 
 # ──────────────────────────────────────────────
 #  输入验证与清理
 # ──────────────────────────────────────────────
-
-import html
-from typing import Optional
-
-def sanitize_user_input(text: str) -> str:
-    """清理用户输入，防止 XSS 和注入攻击"""
-    if not text:
-        return ""
-
-    # 先检测危险模式（在 HTML 转义前检测，转义后模式会变化）
-    dangerous_patterns = [
-        r'<script[^>]*>.*?</script>',
-        r'javascript:',
-        r'on\w+\s*=',
-        r'eval\s*\(',
-        r'expression\s*\(',
-        r'</script>',  # 防止闭合标签注入
-        r'<iframe',
-        r'<object',
-        r'<embed',
-    ]
-
-    import re
-    for pattern in dangerous_patterns:
-        if re.search(pattern, text, re.IGNORECASE):
-            raise ValueError(f"检测到潜在的安全风险模式")
-
-    # HTML 转义
-    text = html.escape(text)
-
-    # JSON 转义（防止 JSON 注入，特别是在 JSON 响应中）
-    text = text.replace('\\', '\\\\').replace('"', '\\"')
-
-    return text
 
 
 def validate_input(data: dict, required_fields: list, max_lengths: dict = None) -> Optional[tuple]:
@@ -101,27 +87,6 @@ def validate_input(data: dict, required_fields: list, max_lengths: dict = None) 
 
     return None
 
-# ──────────────────────────────────────────────
-#  敏感信息保护
-# ──────────────────────────────────────────────
-
-class SecretStr:
-    """保护敏感字符串，防止在日志和异常堆栈中泄露"""
-    def __init__(self, value: str):
-        self._value = value
-
-    def get(self) -> str:
-        return self._value
-
-    def __repr__(self):
-        return "SecretStr('***')"
-
-    def __str__(self):
-        return "***"
-
-    def __bool__(self):
-        return bool(self._value)
-
 
 # ──────────────────────────────────────────────
 #  启动验证与配置
@@ -139,32 +104,56 @@ if not config.MOCK_MODE:
 else:
     logger.warning("⚠️  Mock 模式已启用，Agent 功能将受限")
 
-# 初始化 Agent Pool（使用 A2A 协议）
+# 初始化 Agent Pool（使用 A2A 协议 + Bearer Token 鉴权支持）
+# 从 agent_config 单一数据源动态注册 3 个 Agent（GLM / DeepSeek / MiniMax）
+# N-3 fix: 只注册有可用 API Key 的 agent，未配置的不进 pool（避免无意义的 401 调用）
 agent_pool = AgentPool()
-agent_pool.register(
-    "claude",
-    f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}",
-    timeout=config.API_TIMEOUT,
-    max_retries=3
-)
-agent_pool.register(
-    "glm",
-    f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}",
-    timeout=config.API_TIMEOUT,
-    max_retries=3
-)
+_KEY_BY_AID = {
+    "glm": config.GLM_API_KEY,
+    "deepseek": config.DEEPSEEK_API_KEY,
+    "minimax": config.MINIMAX_API_KEY,
+}
+for _aid in VALID_AGENTS:
+    if config._is_placeholder(_KEY_BY_AID.get(_aid)):
+        logger.warning(f"Agent '{_aid}' 的 API Key 未配置或为占位符，跳过 A2A pool 注册（该 agent 不可用）")
+        continue
+    agent_pool.register(
+        _aid,
+        resolve_agent_url(_aid),
+        headers=build_auth_header(_aid),
+        timeout=config.API_TIMEOUT,
+        max_retries=3,
+    )
+    logger.info(f"Agent '{_aid}' 已注册到 A2A pool (URL: {resolve_agent_url(_aid)})")
 
-# 保留直接实例化的 Agent（用于关闭时清理）
-claude_agent = ClaudeAgent(
-    api_key=SecretStr(config.ANTHROPIC_API_KEY or ""),
-    base_url=os.getenv("CLAUDE_BASE_URL", "https://cc-vibe.com"),
-    model=os.getenv("CLAUDE_MODEL", "claude-opus-4-6"),
-)
-glm_agent = GLMAgent(
-    api_key=SecretStr(config.GLM_API_KEY or ""),
-    base_url=os.getenv("GLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
-    model=os.getenv("GLM_MODEL", "glm-5.1"),
-)
+# 保留直接实例化的 Agent（用于关闭时清理 / 编程工作流直接调用）
+# 注：阶段 -1 仅保留 GLM / DeepSeek / MiniMax，Claude 已移除
+_agents_instances = {}
+
+if config.GLM_API_KEY:
+    _agents_instances["glm"] = GLMAgent(
+        api_key=SecretStr(config.GLM_API_KEY),
+        base_url=os.getenv("GLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
+        model=os.getenv("GLM_MODEL", "glm-5.1"),
+    )
+
+if config.DEEPSEEK_API_KEY:
+    _agents_instances["deepseek"] = DeepSeekAgent(
+        api_key=SecretStr(config.DEEPSEEK_API_KEY),
+        base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
+        model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+    )
+
+if config.MINIMAX_API_KEY:
+    _agents_instances["minimax"] = MiniMaxAgent(
+        api_key=SecretStr(config.MINIMAX_API_KEY),
+        base_url=os.getenv("MINIMAX_BASE_URL", "https://api.minimax.chat/v1"),
+        model=os.getenv("MINIMAX_MODEL", "MiniMax-M3"),
+    )
+
+glm_agent = _agents_instances.get("glm")
+deepseek_agent = _agents_instances.get("deepseek")
+minimax_agent = _agents_instances.get("minimax")
 
 history_manager = HistoryManager(storage_dir="history")
 start_time = time.time()
@@ -248,8 +237,6 @@ def _get_loop():
 
 def _run_async(coro, timeout=None):
     """运行异步协程（向后兼容）"""
-    if timeout is None:
-        timeout = config.API_TIMEOUT
     return _event_loop_manager.run_async(coro, timeout)
 
 
@@ -296,8 +283,8 @@ class LRUCache:
                 return None
             # 检查是否过期
             if time.time() - self.timestamps[key] > self.ttl:
-                del self.cache[key]
-                del self.timestamps[key]
+                self.cache.pop(key, None)
+                self.timestamps.pop(key, None)
                 return None
             # 移到末尾（最近使用）
             self.cache.move_to_end(key)
@@ -341,8 +328,8 @@ def _shutdown_loop():
     """优雅关闭事件循环和 HTTP 客户端"""
     # 先关闭 HTTP 客户端（在循环关闭前）
     try:
-        _event_loop_manager.run_async(claude_agent.close(), timeout=config.SHUTDOWN_TIMEOUT)
-        _event_loop_manager.run_async(glm_agent.close(), timeout=config.SHUTDOWN_TIMEOUT)
+        for _agent in _agents_instances.values():
+            _event_loop_manager.run_async(_agent.close(), timeout=config.SHUTDOWN_TIMEOUT)
     except Exception as e:
         logger.error(f"关闭 HTTP 客户端失败: {e}")
 
@@ -372,18 +359,27 @@ def _is_similar(text1, text2, threshold=0.8):
 
 _VERB = r"(?:去|来|帮忙|帮助|执行|做|完成|分析|收集|整理|搜索|查找|写|生成|回答|解释|翻译|总结|对比|评估|规划|设计|优化|测试|检查|审阅|给出|列出|推荐|描述|说明)"
 
-DELEGATE_PATTERNS = {
-    "claude": [
-        re.compile(rf"让\s*(?:glm|GLM|GLM-?5\.?1?)\s*{_VERB}", re.IGNORECASE),
-        re.compile(r"(?:委派|派遣|分配|转交|交给|委托)\s*(?:给?\s*(?:glm|GLM|GLM-?5\.?1?))", re.IGNORECASE),
-        re.compile(r"(?:请|叫|让)\s*(?:glm|GLM|GLM-?5\.?1?)\s", re.IGNORECASE),
-    ],
-    "glm": [
-        re.compile(rf"让\s*(?:claude|Claude)\s*{_VERB}", re.IGNORECASE),
-        re.compile(r"(?:委派|派遣|分配|转交|交给|委托)\s*(?:给?\s*(?:claude|Claude))", re.IGNORECASE),
-        re.compile(r"(?:请|叫|让)\s*(?:claude|Claude)\s", re.IGNORECASE),
-    ],
-}
+
+def _build_delegate_patterns() -> Dict[str, List[re.Pattern]]:
+    """
+    根据 DELEGATION_MAP 动态生成委派正则。
+    阶段 -1: 不再硬编码 Agent 名称，关键词从 agent_config 单一数据源派生。
+    """
+    patterns: Dict[str, List[re.Pattern]] = {}
+    for agent_id, targets in DELEGATION_MAP.items():
+        agent_patterns: List[re.Pattern] = []
+        for target_id in targets:
+            display = AGENT_DISPLAY_NAMES.get(target_id, target_id)
+            agent_patterns.extend([
+                re.compile(rf"让\s*(?:{target_id}|{display})\s*{_VERB}", re.IGNORECASE),
+                re.compile(r"(?:委派|派遣|分配|转交|交给|委托)\s*(?:给?\s*(?:" + target_id + r"|" + re.escape(display) + r"))", re.IGNORECASE),
+                re.compile(r"(?:请|叫|让)\s*(?:" + target_id + r"|" + re.escape(display) + r")\s", re.IGNORECASE),
+            ])
+        patterns[agent_id] = agent_patterns
+    return patterns
+
+
+DELEGATE_PATTERNS: Dict[str, List[re.Pattern]] = _build_delegate_patterns()
 
 COLLAB_PATTERNS = [
     re.compile(r"(?:共同|一起|合作|协作|讨论|商量|探讨|研究)(?:讨论|分析|研究|看看|聊聊|说一下|谈谈|分析一下|讨论一下)", re.IGNORECASE),
@@ -397,17 +393,34 @@ def detect_intent(message, from_agent):
         if p.search(message):
             return {"type": "collab", "task": message}
 
-    if from_agent in ("claude", "glm"):
+    if from_agent in VALID_AGENTS:
         for p in DELEGATE_PATTERNS.get(from_agent, []):
             if p.search(message):
-                target = "glm" if from_agent == "claude" else "claude"
-                target_name = "GLM-5.1" if target == "glm" else "Claude"
+                msg_lower = message.lower()
+                mentioned = []
+                for aid in VALID_AGENTS:
+                    if aid in msg_lower or AGENT_DISPLAY_NAMES.get(aid, "").lower() in msg_lower:
+                        mentioned.append(aid)
+
+                if len(mentioned) > 1:
+                    return {"type": "orchestrate", "task": message}
+
+                if mentioned:
+                    target = mentioned[0]
+                else:
+                    others = [a for a in VALID_AGENTS if a != from_agent]
+                    target = others[0] if others else from_agent
+
+                if target == from_agent:
+                    others = [a for a in VALID_AGENTS if a != from_agent]
+                    target = others[0] if others else from_agent
+
+                target_name = AGENT_DISPLAY_NAMES.get(target, target)
                 extract_prompt = (
                     f"用户说：「{message}」\n\n"
                     f"请从这句话中提取出需要 {target_name} 执行的具体任务内容。\n"
                     f"只返回任务内容本身，不要添加任何解释或前缀。"
                 )
-                # 使用 A2A 协议调用
                 task = _run_async(_call_direct(from_agent, extract_prompt))
                 if task.startswith("[Error]"):
                     task = message
@@ -422,19 +435,47 @@ def _get_agent(name):
 
 
 async def _call_direct(name, msg, session_id="system"):
-    """直接调用 Agent（使用 A2A 协议）"""
+    """直接调用 Agent（使用 A2A 协议），失败时自动 fallback 到其他可用 Agent"""
     caller = agent_pool.get(name)
     if not caller:
-        return f"[Error] Agent '{name}' not found"
+        # M-5 fix: 排除自己，避免选回同名 agent 形成循环
+        fallback = agent_pool.get_any_available(exclude=[name])
+        if fallback:
+            logger.warning(f"Agent '{name}' not found, fallback to '{fallback}'")
+            name = fallback
+            caller = agent_pool.get(name)
+        if not caller:
+            return f"[Error] Agent '{name}' not found and no fallback available"
 
     try:
         result = await caller.call(msg, streaming=False)
         if result.success:
             return result.content
         else:
+            # 主 Agent 失败，尝试 fallback
+            fallback = agent_pool.get_any_available(exclude=[name])
+            if fallback:
+                logger.warning(f"Agent '{name}' call failed, fallback to '{fallback}'")
+                fb_caller = agent_pool.get(fallback)
+                if fb_caller:
+                    fb_result = await fb_caller.call(msg, streaming=False)
+                    if fb_result.success:
+                        return fb_result.content
             return f"[Error] {result.error}"
     except Exception as e:
         logger.error(f"Agent call failed: {name}, error: {e}")
+        # 异常时也尝试 fallback
+        fallback = agent_pool.get_any_available(exclude=[name])
+        if fallback:
+            try:
+                fb_caller = agent_pool.get(fallback)
+                if fb_caller:
+                    fb_result = await fb_caller.call(msg, streaming=False)
+                    if fb_result.success:
+                        logger.info(f"Fallback to '{fallback}' succeeded")
+                        return fb_result.content
+            except Exception:
+                pass
         return f"[Error] {type(e).__name__}: {e}"
 
 
@@ -483,8 +524,19 @@ def _call_streaming_sync(name, msg, session_id):
     t = threading.Thread(target=run_call, daemon=True)
     t.start()
 
+    empty_count = 0
+    max_empty = 100  # 最多 100 次空等待（约5分钟超时）
     while True:
-        item = q.get()  # block until available
+        try:
+            item = q.get(timeout=3.0)
+            empty_count = 0
+        except _queue_mod.Empty:
+            empty_count += 1
+            if empty_count > max_empty or done_flag[0]:
+                if error_holder[0]:
+                    yield error_holder[0]
+                return
+            continue
         if item is None:
             break
         yield item
@@ -500,11 +552,35 @@ def _is_aborted(req_id):
     return evt is not None and evt.is_set()
 
 
+# ── Frontend serving ────────────────────────────────────────────────────────
+# Order of preference:
+#   1. New Vue 3 build at static/dist/index.html (impeccable-compliant redesign)
+#   2. Fallback to legacy templates/index.html if dist hasn't been built yet
+_DIST_DIR = os.path.join(os.path.dirname(__file__), "static", "dist")
+_DIST_INDEX = os.path.join(_DIST_DIR, "index.html")
+_LEGACY_INDEX = os.path.join(os.path.dirname(__file__), "templates", "index.html")
+
+
+def _serve_vue_index():
+    if os.path.isfile(_DIST_INDEX):
+        with open(_DIST_INDEX, "r", encoding="utf-8") as f:
+            return f.read()
+    with open(_LEGACY_INDEX, "r", encoding="utf-8") as f:
+        return f.read()
+
+
 @app.route("/")
 def index():
-    tpl_path = os.path.join(os.path.dirname(__file__), "templates", "index.html")
-    with open(tpl_path, "r", encoding="utf-8") as f:
-        return f.read()
+    return _serve_vue_index()
+
+
+@app.route("/assets/<path:filename>")
+def vue_assets(filename):
+    """Serve Vite-emitted hashed assets (CSS/JS/fonts/images)."""
+    from flask import send_from_directory
+    if os.path.isdir(_DIST_DIR):
+        return send_from_directory(os.path.join(_DIST_DIR, "assets"), filename)
+    return ("", 404)
 
 
 @app.route("/health")
@@ -514,7 +590,31 @@ def health():
 
 @app.route("/api/status")
 def agent_status():
-    return jsonify({"agents": {"claude": {"model": claude_agent.model}, "glm": {"model": glm_agent.model}}})
+    """返回每个 Agent 的状态/模型（从 agent_config 与实例化对象动态派生）。"""
+    agents_status = {}
+    for aid in VALID_AGENTS:
+        meta = AGENT_META.get(aid, {})
+        instance = _agents_instances.get(aid)
+        agents_status[aid] = {
+            "display_name": meta.get("display_name", aid),
+            "model": getattr(instance, "model", meta.get("provider", "")),
+            "provider": meta.get("provider", ""),
+            "port_a2a": get_env_port(aid),
+        }
+    return jsonify({"agents": agents_status})
+
+
+@app.route("/api/agent-meta")
+def agent_meta_api():
+    """
+    返回 Agent 元数据列表，供前端动态渲染使用。
+
+    阶段 -1 改造：前端无需再硬编码 Agent 列表，从本接口拉取后渲染侧边栏与卡片。
+    """
+    return jsonify({
+        "agents": to_meta_payload(_agent_enabled),
+        "default_collab_participants": list(COLLAB_DEFAULT_PARTICIPANTS),
+    })
 
 
 @app.route("/api/session")
@@ -536,13 +636,15 @@ def chat():
     data = request.json
     if not data:
         return jsonify({"error": "invalid request"}), 400
-    agent = data.get("agent", "claude")
+    agent = data.get("agent") or VALID_AGENTS[0]
     message = data.get("message", "")
     session_id = data.get("session_id", "default")
     req_id = data.get("req_id", "")
 
     if agent not in VALID_AGENTS:
         return jsonify({"error": f"invalid agent: {agent}"}), 400
+    if not _agent_enabled.get(agent, True):
+        return jsonify({"error": f"Agent {agent} is currently disabled"}), 403
     if not message.strip():
         return jsonify({"error": "empty message"}), 400
     if len(message) > MAX_MESSAGE_LENGTH:
@@ -562,43 +664,45 @@ def chat():
     if intent["type"] == "collab":
         return jsonify({"intent": "collab", "task": intent["task"]})
 
+    if intent["type"] == "orchestrate":
+        return jsonify({"intent": "orchestrate", "task": intent["task"]})
+
     _register_abort(req_id)
 
     def generate():
-        start_time = time.time()  # 记录开始时间
-        q = []
+        start_time = time.time()
+        q = _queue_mod.Queue()
         done_flag = threading.Event()
         streamed = [False]
 
         def on_chunk(text):
             streamed[0] = True
-            q.append(text)
+            q.put(text)
 
         def run_invoke():
             try:
                 caller = agent_pool.get(agent)
                 if not caller:
-                    q.append(None)
-                    q.append(f"Agent '{agent}' not found")
+                    q.put(None)
+                    q.put(f"Agent '{agent}' not found")
                     return
                 result = _run_async(caller.call(message, streaming=(on_chunk is not None), on_chunk=on_chunk))
                 if result.success:
                     if isinstance(result.content, str) and not streamed[0]:
-                        q.append(result.content)
+                        q.put(result.content)
                 else:
-                    q.append(None)
-                    q.append(result.error or "Agent call failed")
+                    q.put(None)
+                    q.put(result.error or "Agent call failed")
             except Exception as e:
-                q.append(None)
-                q.append(str(e))
+                q.put(None)
+                q.put(str(e))
             finally:
                 done_flag.set()
 
         t = threading.Thread(target=run_invoke, daemon=True)
         t.start()
 
-        while not done_flag.is_set() or q:
-            # 超时检查（10分钟）
+        while not done_flag.is_set() or not q.empty():
             if time.time() - start_time > 600:
                 yield json.dumps({"type": "error", "data": "请求超时（10分钟）"}, ensure_ascii=False) + "\n"
                 return
@@ -608,14 +712,19 @@ def chat():
                 yield json.dumps({"type": "aborted"}, ensure_ascii=False) + "\n"
                 return
 
-            if q:
-                item = q.pop(0)
+            try:
+                item = q.get(timeout=3.0)
                 if item is None:
-                    yield json.dumps({"type": "error", "data": q.pop(0) if q else "unknown"}, ensure_ascii=False) + "\n"
+                    try:
+                        err_item = q.get(timeout=1.0)
+                    except _queue_mod.Empty:
+                        err_item = "unknown"
+                    yield json.dumps({"type": "error", "data": err_item}, ensure_ascii=False) + "\n"
                     return
                 yield json.dumps({"type": "chunk", "data": item}, ensure_ascii=False) + "\n"
-            else:
-                time.sleep(0.02)
+            except _queue_mod.Empty:
+                now = time.time()
+                yield json.dumps({"type": "heartbeat", "time": now}, ensure_ascii=False) + "\n"
 
         yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
         _remove_abort(req_id)
@@ -628,7 +737,7 @@ def delegate():
     data = request.json
     if not data:
         return jsonify({"error": "invalid request"}), 400
-    from_agent = data.get("from", "claude")
+    from_agent = data.get("from") or VALID_AGENTS[0]
     target_agent = data.get("target", "glm")
     task = data.get("task", "")
     original = data.get("original", task)
@@ -645,68 +754,107 @@ def delegate():
     _register_abort(req_id)
 
     def generate():
-        target_name = "GLM-5.1" if target_agent == "glm" else "Claude"
-        from_name = "Claude" if from_agent == "claude" else "GLM-5.1"
+        target_name = AGENT_DISPLAY_NAMES.get(target_agent, target_agent)
+        from_name = AGENT_DISPLAY_NAMES.get(from_agent, from_agent)
+        q = _queue_mod.Queue()
 
-        prompt = (
-            f"用户给你（{from_name}）下达了任务：「{original}」\n\n"
-            f"请你作为项目经理分析任务，然后用 【委派任务】 开头，写出给 {target_name} Agent 的明确指令。\n"
-            f"先用1-2句话说明理解，再写委派指令。不要自己执行任务。"
-        )
+        def worker():
+            try:
+                prompt = (
+                    f"用户给你（{from_name}）下达了任务：「{original}」\n\n"
+                    f"请你作为项目经理分析任务，然后用 【委派任务】 开头，写出给 {target_name} Agent 的明确指令。\n"
+                    f"先用1-2句话说明理解，再写委派指令。不要自己执行任务。"
+                )
 
-        if _is_aborted(req_id):
-            yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-            _remove_abort(req_id)
-            return
+                if _is_aborted(req_id):
+                    q.put(("aborted", None, None, None))
+                    return
 
-        yield json.dumps({"step": "analyze", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        c_resp = _run_async(_call_direct(from_agent, prompt, session_id))
-        if c_resp.startswith("[Error]"):
-            yield json.dumps({"step": "analyze", "agent": from_agent, "status": "error", "data": c_resp}, ensure_ascii=False) + "\n"
-            return
-        yield json.dumps({"step": "analyze", "agent": from_agent, "status": "done", "data": c_resp}, ensure_ascii=False) + "\n"
+                q.put(("step", "analyze", from_agent, {"status": "running"}))
+                c_resp = _run_async(_call_direct(from_agent, prompt, session_id))
+                if c_resp.startswith("[Error]"):
+                    q.put(("step", "analyze", from_agent, {"status": "error", "data": c_resp}))
+                    return
+                q.put(("step", "analyze", from_agent, {"status": "done", "data": c_resp}))
 
-        if _is_aborted(req_id):
-            yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-            _remove_abort(req_id)
-            return
+                if _is_aborted(req_id):
+                    q.put(("aborted", None, None, None))
+                    return
 
-        m = re.search(r'【委派任务】(.+)', c_resp, re.DOTALL)
-        delegated_task = m.group(1).strip() if m else c_resp
+                m = re.search(r'【委派任务】(.+)', c_resp, re.DOTALL)
+                delegated_task = m.group(1).strip() if m else c_resp
 
-        yield json.dumps({"step": "execute", "agent": target_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        g_resp = _run_async(_call_direct(target_agent, f"{from_name} Agent 委派给你以下任务，请认真执行：\n\n{delegated_task}\n\n请给出详细完整的回答。", session_id))
-        if g_resp.startswith("[Error]"):
-            yield json.dumps({"step": "execute", "agent": target_agent, "status": "error", "data": g_resp}, ensure_ascii=False) + "\n"
-            return
-        yield json.dumps({"step": "execute", "agent": target_agent, "status": "done", "data": g_resp}, ensure_ascii=False) + "\n"
+                q.put(("step", "execute", target_agent, {"status": "running"}))
+                g_resp = _run_async(_call_direct(target_agent, f"{from_name} Agent 委派给你以下任务，请认真执行：\n\n{delegated_task}\n\n请给出详细完整的回答。", session_id))
+                if g_resp.startswith("[Error]"):
+                    q.put(("step", "execute", target_agent, {"status": "error", "data": g_resp}))
+                    return
+                q.put(("step", "execute", target_agent, {"status": "done", "data": g_resp}))
 
-        if _is_aborted(req_id):
-            yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
-            _remove_abort(req_id)
-            return
+                if _is_aborted(req_id):
+                    q.put(("aborted", None, None, None))
+                    return
 
-        yield json.dumps({"step": "summary", "agent": from_agent, "status": "running"}, ensure_ascii=False) + "\n"
-        summary = _run_async(_call_direct(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。", session_id))
-        if summary.startswith("[Error]"):
-            yield json.dumps({"step": "summary", "agent": from_agent, "status": "error", "data": summary}, ensure_ascii=False) + "\n"
-            return
-        yield json.dumps({"step": "summary", "agent": from_agent, "status": "done", "data": summary}, ensure_ascii=False) + "\n"
+                q.put(("step", "summary", from_agent, {"status": "running"}))
+                summary = _run_async(_call_direct(from_agent, f"你是任务协调者。用户原始任务：「{original}」\n\n你委派给了 {target_name}，{target_name} 已返回结果：\n{g_resp}\n\n请直接将 {target_name} 的回答转述给用户，用1-2句话简短说明任务完成即可。不要自己回答用户的问题，只转述 {target_name} 的结果。", session_id))
+                if summary.startswith("[Error]"):
+                    q.put(("step", "summary", from_agent, {"status": "error", "data": summary}))
+                    return
+                q.put(("step", "summary", from_agent, {"status": "done", "data": summary}))
+            except Exception as e:
+                q.put(("error", None, None, {"data": str(e)}))
+            finally:
+                q.put(("done", None, None, None))
 
-        _remove_abort(req_id)
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+        while True:
+            try:
+                msg_type, step, agent, payload = q.get(timeout=3.0)
+            except _queue_mod.Empty:
+                yield json.dumps({"step": "heartbeat", "time": time.time()}, ensure_ascii=False) + "\n"
+                continue
+
+            if msg_type == "aborted":
+                _remove_abort(req_id)
+                yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
+                return
+            elif msg_type == "error":
+                yield json.dumps({"step": "error", "data": payload.get("data", "unknown")}, ensure_ascii=False) + "\n"
+                return
+            elif msg_type == "done":
+                _remove_abort(req_id)
+                return
+            elif msg_type == "step":
+                yield json.dumps({"step": step, "agent": agent, **payload}, ensure_ascii=False) + "\n"
 
     return Response(generate(), mimetype="text/event-stream")
 
 
 @app.route("/api/collab", methods=["POST"])
 def collab():
+    """
+    协作讨论（N-agent 模式）。
+
+    阶段 -1 改造：原设计硬编码 2 个 Agent（Claude + GLM）交替发言。
+    改造后接受 participants 列表参数，支持任意数量 Agent 轮替发言。
+    """
     data = request.json
     if not data:
         return jsonify({"error": "invalid request"}), 400
     topic = data.get("topic", "")
     session_id = data.get("session_id", "default")
     req_id = data.get("req_id", "")
-    max_rounds = min(data.get("max_rounds", 3), 20)  # 增加到 20 轮
+    max_rounds = min(data.get("max_rounds", 3), 20)
+    participants = data.get("participants") or list(COLLAB_DEFAULT_PARTICIPANTS)
+
+    # 校验 participants
+    participants = [p for p in participants if p in VALID_AGENTS]
+    if not participants:
+        participants = [p for p in COLLAB_DEFAULT_PARTICIPANTS if p in VALID_AGENTS]
+    if len(participants) < 2:
+        return jsonify({"error": "至少需要 2 个 Agent 参与协作讨论"}), 400
 
     if not topic.strip():
         return jsonify({"error": "empty topic"}), 400
@@ -717,14 +865,14 @@ def collab():
 
     # 初始化用户消息通道
     collab_channel_id = f"collab-{session_id}"
-    _ = get_user_channel(collab_channel_id)  # 确保通道存在
+    _ = get_user_channel(collab_channel_id)
 
     def generate():
         round_num = 0
-        last_claude = ""
-        last_glm = ""
-        claude_session = f"collab-c-{session_id}"
-        glm_session = f"collab-g-{session_id}"
+        last_responses: Dict[str, str] = {aid: "" for aid in participants}
+        agent_sessions: Dict[str, str] = {
+            aid: f"collab-{aid}-{session_id}" for aid in participants
+        }
 
         while round_num < max_rounds:
             if _is_aborted(req_id):
@@ -732,82 +880,94 @@ def collab():
                 _remove_abort(req_id)
                 return
 
-            # 检查用户是否有插话
             user_fb = get_user_channel(collab_channel_id).format_pending()
             if user_fb:
                 yield json.dumps({"step": "user_feedback", "data": user_fb}, ensure_ascii=False) + "\n"
 
-            is_claude_turn = (round_num % 2 == 0)
-            current_agent = "claude" if is_claude_turn else "glm"
-            agent_name = "Claude" if is_claude_turn else "GLM-5.1"
-
-            # 判断是否是最后一轮
             is_final_round = (round_num == max_rounds - 1)
 
-            if round_num == 0:
-                prompt = f"请用3-4句话分析以下话题：{topic}"
-            else:
-                prev_name = "GLM-5.1" if is_claude_turn else "Claude"
-                prev_text = last_glm if is_claude_turn else last_claude
-
-                if is_final_round:
-                    prompt = (
-                        f"关于「{topic}」的讨论：\n"
-                        f"{prev_name}说：{prev_text}\n\n"
-                        f"这是最后一轮发言，请对整个讨论进行总结陈词，回顾双方观点并给出你的最终立场。"
-                    )
-                else:
-                    prompt = (
-                        f"关于「{topic}」的讨论：\n"
-                        f"{prev_name}说：{prev_text}\n\n"
-                        f"请基于以上观点继续讨论，补充新角度或反驳对方观点。"
-                    )
-
-            # 注入用户反馈
-            if user_fb:
-                prompt += f"\n\n{user_fb}"
-
-            yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "running", "round": round_num + 1}, ensure_ascii=False) + "\n"
-
-            current_session = claude_session if is_claude_turn else glm_session
-
-            # 流式输出
-            full_response = ""
-            for chunk in _call_streaming_sync(current_agent, prompt, current_session):
-                if chunk.startswith("[Error]"):
-                    yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "error", "data": chunk}, ensure_ascii=False) + "\n"
+            for i, current_agent in enumerate(participants):
+                if _is_aborted(req_id):
+                    yield json.dumps({"step": "aborted"}, ensure_ascii=False) + "\n"
+                    _remove_abort(req_id)
                     return
-                full_response += chunk
-                yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "streaming", "data": chunk}, ensure_ascii=False) + "\n"
 
-            resp = full_response
+                if round_num == 0 and i == 0:
+                    prompt = f"请用3-4句话分析以下话题：{topic}"
+                else:
+                    other_views = "\n".join(
+                        f"{AGENT_DISPLAY_NAMES.get(aid, aid)}说：{last_responses.get(aid, '')}"
+                        for aid in participants
+                        if aid != current_agent and last_responses.get(aid)
+                    )
+                    if is_final_round and i == len(participants) - 1:
+                        prompt = (
+                            f"关于「{topic}」的讨论：\n{other_views}\n\n"
+                            f"这是最后一轮发言，请对整个讨论进行总结陈词，"
+                            f"回顾多方观点并给出你的最终立场。"
+                        )
+                    else:
+                        prompt = (
+                            f"关于「{topic}」的讨论：\n{other_views}\n\n"
+                            f"请基于以上观点继续讨论，补充新角度或反驳。"
+                        )
 
-            if is_claude_turn:
-                last_claude = resp
-            else:
-                last_glm = resp
+                if user_fb:
+                    prompt += f"\n\n{user_fb}"
 
-            should_end = "[DISCUSSION_END]" in resp
-            clean_resp = resp.replace("[DISCUSSION_END]", "").strip()
+                yield json.dumps({
+                    "step": f"round{round_num + 1}",
+                    "agent": current_agent,
+                    "status": "running",
+                    "round": round_num + 1,
+                }, ensure_ascii=False) + "\n"
 
-            yield json.dumps({"step": f"round{round_num + 1}", "agent": current_agent, "status": "done", "data": clean_resp}, ensure_ascii=False) + "\n"
+                current_session = agent_sessions[current_agent]
+                full_response = ""
+                for chunk in _call_streaming_sync(current_agent, prompt, current_session):
+                    if chunk.startswith("[Error]"):
+                        yield json.dumps({
+                            "step": f"round{round_num + 1}",
+                            "agent": current_agent,
+                            "status": "error",
+                            "data": chunk,
+                        }, ensure_ascii=False) + "\n"
+                        return
+                    full_response += chunk
+                    yield json.dumps({
+                        "step": f"round{round_num + 1}",
+                        "agent": current_agent,
+                        "status": "streaming",
+                        "data": chunk,
+                    }, ensure_ascii=False) + "\n"
 
-            if should_end:
-                yield json.dumps({"step": "completed", "reason": "agents agree discussion is sufficient"}, ensure_ascii=False) + "\n"
-                _remove_abort(req_id)
-                return
+                last_responses[current_agent] = full_response
+                should_end = "[DISCUSSION_END]" in full_response
+                clean_resp = full_response.replace("[DISCUSSION_END]", "").strip()
 
-            if round_num >= 3:
-                # 比较当前发言与对方上一轮发言（检测是否在重复对方观点）
-                prev = last_glm if is_claude_turn else last_claude
-                if prev and _is_similar(clean_resp, prev):
+                yield json.dumps({
+                    "step": f"round{round_num + 1}",
+                    "agent": current_agent,
+                    "status": "done",
+                    "data": clean_resp,
+                }, ensure_ascii=False) + "\n"
+
+                if should_end:
+                    yield json.dumps({"step": "completed", "reason": "讨论达成共识"}, ensure_ascii=False) + "\n"
+                    _remove_abort(req_id)
+                    return
+
+            # 多 Agent 时，简单做相似度收敛检测
+            if round_num >= 2 and len(participants) == 2:
+                a, b = participants
+                if last_responses.get(a) and last_responses.get(b) and _is_similar(last_responses[a], last_responses[b]):
                     yield json.dumps({"step": "completed", "reason": "观点已趋同，讨论结束"}, ensure_ascii=False) + "\n"
                     _remove_abort(req_id)
                     return
 
             round_num += 1
 
-        yield json.dumps({"step": "completed", "reason": f"reached max rounds ({max_rounds})"}, ensure_ascii=False) + "\n"
+        yield json.dumps({"step": "completed", "reason": f"达到最大轮次 ({max_rounds})"}, ensure_ascii=False) + "\n"
         _remove_abort(req_id)
 
     return Response(generate(), mimetype="text/event-stream")
@@ -826,7 +986,7 @@ from dataclasses import asdict
 # 工作流会话存储（线程安全，LRU 淘汰）
 MAX_WORKFLOW_SESSIONS = 64
 _wf_sessions_lock = threading.Lock()
-_workflow_sessions: dict = {}
+_workflow_sessions: OrderedDict = OrderedDict()
 
 
 def _serialize_session(session: WorkflowSession) -> dict:
@@ -847,7 +1007,7 @@ def _run_workflow_in_thread(coro, progress_q, done_flag):
     try:
         loop.run_until_complete(coro)
     except Exception as e:
-        progress_q.append({"phase": "error", "message": f"{type(e).__name__}: {e}"})
+        progress_q.put({"phase": "error", "message": f"{type(e).__name__}: {e}"})
         logger.error(f"工作流执行异常: {type(e).__name__}: {e}", exc_info=True)
     finally:
         try:
@@ -924,12 +1084,12 @@ def project_start():
     _register_abort(req_id)
 
     def generate():
-        progress_q = []
+        progress_q = _queue_mod.Queue()
         done_flag = threading.Event()
         session_holder = [None]
 
         def on_progress(event: dict):
-            progress_q.append(event)
+            progress_q.put(event)
 
         async def run():
             workflow = ProgrammingWorkflow(agent_pool)
@@ -945,43 +1105,30 @@ def project_start():
                              args=(run(), progress_q, done_flag), daemon=True)
         t.start()
 
-        heartbeat_interval = 3.0
-        last_heartbeat = time.time()
-
-        while not done_flag.is_set() or progress_q:
+        while not done_flag.is_set() or not progress_q.empty():
             if _is_aborted(req_id):
                 _remove_abort(req_id)
                 yield json.dumps({"phase": "aborted"}, ensure_ascii=False) + "\n"
                 return
 
-            if progress_q:
-                item = progress_q.pop(0)
+            try:
+                item = progress_q.get(timeout=3.0)
                 phase = item.get("phase", "")
 
                 if phase == "error":
                     yield json.dumps(item, ensure_ascii=False) + "\n"
                     return
                 elif phase == "content":
-                    # 推送实际内容到前端
                     yield json.dumps(item, ensure_ascii=False) + "\n"
                 elif phase == "thinking":
                     yield json.dumps(item, ensure_ascii=False) + "\n"
-                    last_heartbeat = time.time()
                 elif phase == "completed":
-                    pass  # 由 phase4_done 触发
+                    pass
                 else:
                     yield json.dumps(item, ensure_ascii=False) + "\n"
+            except _queue_mod.Empty:
+                yield json.dumps({"phase": "heartbeat", "time": time.time()}, ensure_ascii=False) + "\n"
 
-                last_heartbeat = time.time()
-            else:
-                # 心跳：每 3 秒推送一次，让前端知道还在运行
-                now = time.time()
-                if now - last_heartbeat >= heartbeat_interval:
-                    last_heartbeat = now
-                    yield json.dumps({"phase": "heartbeat", "time": now}, ensure_ascii=False) + "\n"
-                time.sleep(0.15)
-
-        # 最终推送完成信息
         session = session_holder[0]
         if session:
             result = {"phase": "completed", "session_id": session.session_id}
@@ -1020,6 +1167,7 @@ def project_run_phase(phase_name):
     with _wf_sessions_lock:
         if session_id and session_id in _workflow_sessions:
             session = _workflow_sessions[session_id]
+            _workflow_sessions.move_to_end(session_id)
     if session is None and requirements:
         session = WorkflowSession(
             session_id=session_id or f"wf_{uuid.uuid4().hex[:8]}",
@@ -1036,11 +1184,11 @@ def project_run_phase(phase_name):
     _register_abort(req_id)
 
     def generate():
-        progress_q = []
+        progress_q = _queue_mod.Queue()
         done_flag = threading.Event()
 
         def on_progress(event: dict):
-            progress_q.append(event)
+            progress_q.put(event)
 
         phase_methods = {
             "phase1": "phase1_understand_requirements",
@@ -1057,17 +1205,14 @@ def project_run_phase(phase_name):
                              args=(run(), progress_q, done_flag), daemon=True)
         t.start()
 
-        heartbeat_interval = 3.0
-        last_heartbeat = time.time()
-
-        while not done_flag.is_set() or progress_q:
+        while not done_flag.is_set() or not progress_q.empty():
             if _is_aborted(req_id):
                 _remove_abort(req_id)
                 yield json.dumps({"phase": "aborted"}, ensure_ascii=False) + "\n"
                 return
 
-            if progress_q:
-                item = progress_q.pop(0)
+            try:
+                item = progress_q.get(timeout=3.0)
                 phase = item.get("phase", "")
 
                 if phase == "error":
@@ -1075,13 +1220,8 @@ def project_run_phase(phase_name):
                     return
                 else:
                     yield json.dumps(item, ensure_ascii=False) + "\n"
-                last_heartbeat = time.time()
-            else:
-                now = time.time()
-                if now - last_heartbeat >= heartbeat_interval:
-                    last_heartbeat = now
-                    yield json.dumps({"phase": "heartbeat", "time": now}, ensure_ascii=False) + "\n"
-                time.sleep(0.15)
+            except _queue_mod.Empty:
+                yield json.dumps({"phase": "heartbeat", "time": time.time()}, ensure_ascii=False) + "\n"
 
         _remove_abort(req_id)
 
@@ -1093,23 +1233,19 @@ def project_status(project_id):
     """查询工作流会话状态"""
     with _wf_sessions_lock:
         session = _workflow_sessions.get(project_id)
+        if session:
+            _workflow_sessions.move_to_end(project_id)
     if session:
         return jsonify({"success": True, "source": "workflow", "session": _serialize_session(session)})
 
     try:
-        from agents.tools import read_file
-        project_file = f"projects/{project_id}/project.json"
-        content = _run_async(read_file(project_file))
-
-        if "文件不存在" in content or "安全检查未通过" in content:
-            return jsonify({"error": "项目不存在"}), 404
-
-        json_start = content.find("{")
-        if json_start != -1:
-            project_data = json.loads(content[json_start:])
+        project_file = os.path.join(WORKSPACE_BASE, "projects", project_id, "project.json")
+        if os.path.exists(project_file):
+            with open(project_file, "r", encoding="utf-8") as f:
+                project_data = json.load(f)
             return jsonify({"success": True, "source": "file", "project": project_data})
         else:
-            return jsonify({"error": "项目数据格式错误"}), 500
+            return jsonify({"error": "项目不存在"}), 404
     except Exception as e:
         logger.error(f"查询项目状态失败: {type(e).__name__}: {e}")
         return jsonify({"error": f"查询失败: {type(e).__name__}"}), 500
@@ -1193,12 +1329,265 @@ def history():
     return jsonify(sessions)
 
 
+# ──────────────────────────────────────────────
+#  编排引擎 API (Orchestrator Engine)
+# ──────────────────────────────────────────────
+
+from agents.orchestrator.engine import OrchestratorEngine
+from agents.orchestrator.models import NegotiationConfig
+
+_orchestrator = OrchestratorEngine.get_instance()
+_orchestrator_initialized = threading.Event()
+
+
+def _init_orchestrator():
+    if _orchestrator_initialized.is_set():
+        return
+    try:
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(_orchestrator.initialize())
+        loop.close()
+        _orchestrator_initialized.set()
+        logger.info("OrchestratorEngine initialized successfully")
+    except Exception as e:
+        logger.error(f"OrchestratorEngine init failed: {e}")
+
+
+def _run_orchestrator_async(coro, timeout=300):
+    loop = _get_loop()
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result(timeout=timeout)
+
+
+@app.route("/api/agents")
+def list_agents():
+    return jsonify({"agents": _orchestrator.get_agents_info()})
+
+
+@app.route("/api/agents/health")
+def agents_health():
+    try:
+        result = _run_orchestrator_async(_orchestrator.health_check(), timeout=15)
+        return jsonify({"health": result})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/agents/toggle", methods=["POST"])
+def toggle_agent():
+    data = request.json
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
+    agent_id = data.get("agent_id", "")
+    enabled = data.get("enabled", True)
+    if agent_id not in VALID_AGENTS:
+        return jsonify({"error": f"unknown agent: {agent_id}"}), 400
+    _agent_enabled[agent_id] = enabled
+
+    registry = _orchestrator.get_registry()
+    info = registry.get(agent_id)
+    if info:
+        info.status = "available" if enabled else "disabled"
+
+    agent_name = AGENT_DISPLAY_NAMES.get(agent_id, agent_id)
+    logger.info(f"Agent {agent_name} {'enabled' if enabled else 'disabled'}")
+    return jsonify({"success": True, "agent_id": agent_id, "enabled": enabled, "agents": _agent_enabled})
+
+
+@app.route("/api/agents/status")
+def agents_status():
+    return jsonify({"agents": _agent_enabled})
+
+
+@app.route("/api/orchestrate", methods=["POST"])
+def orchestrate():
+    data = request.json
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
+
+    message = data.get("message", "")
+    session_id = data.get("session_id", "default")
+    req_id = data.get("req_id", "")
+    preferred_agent = data.get("preferred_agent")
+    mode = data.get("mode", "auto")
+
+    if not message.strip():
+        return jsonify({"error": "empty message"}), 400
+    if len(message) > MAX_MESSAGE_LENGTH:
+        return jsonify({"error": f"message too long (max {MAX_MESSAGE_LENGTH} chars)"}), 400
+
+    _register_abort(req_id)
+
+    if not _orchestrator_initialized.is_set():
+        _init_orchestrator()
+
+    def generate():
+        progress_q = _queue_mod.Queue()
+        done_flag = threading.Event()
+        error_holder = [None]
+
+        def on_progress(event: dict):
+            progress_q.put(event)
+
+        async def run():
+            return await _orchestrator.orchestrate(
+                user_message=message,
+                session_id=session_id,
+                preferred_agent=preferred_agent,
+                mode=mode,
+                on_progress=on_progress,
+            )
+
+        def run_in_thread():
+            try:
+                loop = asyncio.new_event_loop()
+                result = loop.run_until_complete(run())
+                progress_q.put({"phase": "_final_result", "result": result})
+                loop.close()
+            except Exception as e:
+                error_holder[0] = str(e)
+            finally:
+                done_flag.set()
+
+        t = threading.Thread(target=run_in_thread, daemon=True)
+        t.start()
+
+        agent_display_names = AGENT_DISPLAY_NAMES
+
+        while not done_flag.is_set() or not progress_q.empty():
+            if _is_aborted(req_id):
+                _remove_abort(req_id)
+                yield json.dumps({"phase": "aborted"}, ensure_ascii=False) + "\n"
+                return
+
+            try:
+                item = progress_q.get(timeout=3.0)
+                phase = item.get("phase", "")
+
+                if phase == "_final_result":
+                    wf_result = item.get("result")
+                    if wf_result:
+                        summary_parts = []
+                        for r in wf_result.results:
+                            if r.success and r.content:
+                                summary_parts.append(r.content)
+                        yield json.dumps({
+                            "phase": "completed",
+                            "success": wf_result.success,
+                            "summary": wf_result.summary,
+                            "results": [
+                                {
+                                    "agent": r.agent_id,
+                                    "agent_name": agent_display_names.get(r.agent_id, r.agent_id),
+                                    "success": r.success,
+                                    "content": r.content if r.success else None,
+                                    "error": r.error if not r.success else None,
+                                }
+                                for r in wf_result.results
+                            ],
+                        }, ensure_ascii=False) + "\n"
+                    continue
+
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+            except _queue_mod.Empty:
+                yield json.dumps({"phase": "heartbeat", "time": time.time()}, ensure_ascii=False) + "\n"
+
+        if error_holder[0]:
+            yield json.dumps({"phase": "error", "message": error_holder[0]}, ensure_ascii=False) + "\n"
+
+        _remove_abort(req_id)
+
+    return Response(generate(), mimetype="text/event-stream")
+
+
+@app.route("/api/negotiate", methods=["POST"])
+def negotiate():
+    data = request.json
+    if not data:
+        return jsonify({"error": "invalid request"}), 400
+
+    topic = data.get("topic", "")
+    participants = data.get("participants", [])
+    max_rounds = min(data.get("max_rounds", 5), 20)
+    req_id = data.get("req_id", "")
+
+    if not topic.strip():
+        return jsonify({"error": "empty topic"}), 400
+
+    _register_abort(req_id)
+
+    if not _orchestrator_initialized.is_set():
+        _init_orchestrator()
+
+    def generate():
+        progress_q = _queue_mod.Queue()
+        done_flag = threading.Event()
+
+        def on_progress(event: dict):
+            progress_q.put(event)
+
+        async def run():
+            return await _orchestrator.negotiate(
+                topic=topic,
+                participants=participants if participants else None,
+                max_rounds=max_rounds,
+                on_progress=on_progress,
+            )
+
+        negotiation_result_holder = [None]
+
+        def run_in_thread():
+            try:
+                loop = asyncio.new_event_loop()
+                result = loop.run_until_complete(run())
+                negotiation_result_holder[0] = result
+                progress_q.put({"phase": "_negotiation_done", "result": result})
+                loop.close()
+            except Exception as e:
+                progress_q.put({"phase": "error", "message": str(e)})
+            finally:
+                done_flag.set()
+
+        t = threading.Thread(target=run_in_thread, daemon=True)
+        t.start()
+
+        while not done_flag.is_set() or not progress_q.empty():
+            if _is_aborted(req_id):
+                _remove_abort(req_id)
+                yield json.dumps({"phase": "aborted"}, ensure_ascii=False) + "\n"
+                return
+
+            try:
+                item = progress_q.get(timeout=3.0)
+                phase = item.get("phase", "")
+
+                if phase == "_negotiation_done":
+                    nr = item.get("result")
+                    yield json.dumps({
+                        "phase": "completed",
+                        "session_id": nr.session_id,
+                        "consensus_reached": nr.consensus_reached,
+                        "rounds": nr.rounds,
+                        "summary": nr.summary,
+                    }, ensure_ascii=False) + "\n"
+                    continue
+
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+            except _queue_mod.Empty:
+                yield json.dumps({"phase": "heartbeat", "time": time.time()}, ensure_ascii=False) + "\n"
+
+        _remove_abort(req_id)
+
+    return Response(generate(), mimetype="text/event-stream")
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
-    web_port = int(os.getenv("WEB_UI_PORT", "7860"))
+    web_port = config.WEB_UI_PORT
     logger.info("=" * 50)
-    logger.info("  A2A Multi-Agent System (Flask)")
+    logger.info("  A2A Multi-Agent System (Flask + Orchestrator Engine)")
     logger.info(f"  http://127.0.0.1:{web_port}")
     logger.info("=" * 50)
     _get_loop()
+    _init_orchestrator()
     app.run(host="0.0.0.0", port=web_port, debug=False)

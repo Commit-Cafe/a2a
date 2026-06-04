@@ -1,0 +1,21 @@
+import { createApp } from 'vue'
+import { createPinia } from 'pinia'
+
+import App from './App.vue'
+import { router } from './router'
+import { useThemeStore } from './stores/theme'
+
+import './main.css'
+import './styles/tokens.css'
+import './styles/base.css'
+import './styles/components.css'
+
+const app = createApp(App)
+app.use(createPinia())
+app.use(router)
+
+// Apply persisted theme to <html> before mount to avoid FOUC
+const theme = useThemeStore()
+theme.apply()
+
+app.mount('#app')

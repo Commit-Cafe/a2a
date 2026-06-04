@@ -1,3 +1,13 @@
+"""
+chat.py — 命令行直连 Agent
+
+阶段 -1 改造：
+- 移除 Claude Agent（已迁移到 DeepSeek）
+- 3 槽位：DeepSeek / GLM / MiniMax
+- Agent URL 从 agent_config 单一数据源派生
+- 端口支持环境变量覆盖
+"""
+
 import asyncio
 import os
 import sys
@@ -11,18 +21,30 @@ from a2a.client import A2ACardResolver, ClientConfig, create_client
 from a2a.helpers import new_text_message
 from a2a.types.a2a_pb2 import Role, SendMessageRequest
 
+from agents.agent_config import (
+    AGENT_DISPLAY_NAMES,
+    AGENT_META,
+    get_env_port,
+    resolve_agent_url,
+)
+
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-AGENTS = {
-    "claude": {
-        "url": f"http://127.0.0.1:{os.getenv('CLAUDE_AGENT_PORT', '10000')}",
-        "name": "Claude Agent",
-    },
-    "glm": {
-        "url": f"http://127.0.0.1:{os.getenv('GLM_AGENT_PORT', '10001')}",
-        "name": "GLM-5.1 Agent",
-    },
-}
+
+def _build_agents() -> dict:
+    """从 agent_config 动态构建 AGENTS 字典。"""
+    return {
+        aid: {
+            "url": resolve_agent_url(aid),
+            "name": f"{AGENT_DISPLAY_NAMES.get(aid, aid)} Agent",
+        }
+        for aid in AGENT_META
+    }
+
+
+AGENTS = _build_agents()
+
+HTTP_TIMEOUT = 300.0
 
 
 async def chat_with_agent(agent_key: str):
@@ -32,7 +54,7 @@ async def chat_with_agent(agent_key: str):
     print(f"  Type 'quit' to exit, 'switch' to change agent")
     print(f"{'='*50}\n")
 
-    async with httpx.AsyncClient(timeout=300.0) as httpx_client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as httpx_client:
         resolver = A2ACardResolver(httpx_client=httpx_client, base_url=agent["url"])
         card = await resolver.get_agent_card()
         config = ClientConfig(streaming=False, httpx_client=httpx_client)
@@ -61,19 +83,17 @@ async def chat_with_agent(agent_key: str):
                 msg = new_text_message(full_prompt, role=Role.ROLE_USER)
                 req = SendMessageRequest(message=msg)
 
+                # F-2 fix: 改用结构化字段提取，去掉字符串匹配/重复发送
+                from agents.shared import extract_text_from_chunk as _extract_text
+
                 result_text = ""
                 async for chunk in client.send_message(req):
-                    chunk_str = str(chunk)
-                    if "text:" in chunk_str and "claude_response" in chunk_str or "glm_response" in chunk_str:
-                        lines = chunk_str.split('\n')
-                        for line in lines:
-                            line = line.strip()
-                            if line.startswith("text:"):
-                                result_text = line[5:].strip().strip('"')
+                    text = _extract_text(chunk)
+                    if text:
+                        result_text = text
 
                 if not result_text:
-                    for chunk_str in [str(chunk) async for chunk in client.send_message(req)]:
-                        pass
+                    result_text = "(无响应)"
 
                 print(f"\r[{agent['name']}] > {result_text[:2000]}")
                 history.append({"role": "assistant", "content": result_text[:2000]})
@@ -85,16 +105,22 @@ async def chat_with_agent(agent_key: str):
 
 
 async def main():
+    agent_order = list(AGENTS.keys())
+
     if len(sys.argv) > 1 and sys.argv[1] in AGENTS:
         agent_key = sys.argv[1]
     else:
         print("A2A Agent Direct Chat")
-        print("Usage: python chat.py [claude|glm]")
+        print("Usage: python chat.py [" + "|".join(agent_order) + "]")
         print("\nSelect agent:")
-        print("  1. Claude")
-        print("  2. GLM-5.1")
-        choice = input("\nChoice (1/2): ").strip()
-        agent_key = "claude" if choice == "1" else "glm"
+        for i, aid in enumerate(agent_order, 1):
+            print(f"  {i}. {AGENT_DISPLAY_NAMES.get(aid, aid)}")
+        choice = input("\nChoice (" + "/".join(str(i) for i in range(1, len(agent_order) + 1)) + "): ").strip()
+        try:
+            idx = int(choice) - 1
+            agent_key = agent_order[idx]
+        except (ValueError, IndexError):
+            agent_key = agent_order[0]
 
     while True:
         result = await chat_with_agent(agent_key)
@@ -102,7 +128,9 @@ async def main():
             print("\nGoodbye!")
             break
         elif result == "switch":
-            agent_key = "glm" if agent_key == "claude" else "claude"
+            current_idx = agent_order.index(agent_key) if agent_key in agent_order else 0
+            next_idx = (current_idx + 1) % len(agent_order)
+            agent_key = agent_order[next_idx]
 
 
 if __name__ == "__main__":

@@ -1,0 +1,20 @@
+# ---- opencode-a2a (A2A Server) ----
+# 每个 opencode-a2a 实例通过环境变量区分
+# A2A_PORT, A2A_TITLE, OPENCODE_BASE_URL, A2A_STATIC_AUTH_CREDENTIALS
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir opencode-a2a==1.1.1
+
+# A2A 端口（通过环境变量覆盖）
+EXPOSE 11001
+
+# 健康检查：访问 Agent Card
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:${A2A_PORT:-11001}/.well-known/agent-card.json')" || exit 1
+
+ENV PYTHONUNBUFFERED=1
+
+CMD ["opencode-a2a", "serve"]

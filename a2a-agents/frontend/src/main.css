@@ -1,0 +1,9 @@
+/*
+ * main.css — global imports
+ *
+ * Imports the bundled Geist Sans + Geist Mono variable fonts
+ * (from @fontsource-variable, no external CDN, offline-capable).
+ */
+
+@import '@fontsource-variable/geist/index.css';
+@import '@fontsource-variable/geist-mono/index.css';

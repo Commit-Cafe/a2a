@@ -1,7 +1,26 @@
-a2a-sdk==1.0.1
-protobuf==5.29.6
-httpx==0.28.1
-uvicorn==0.44.0
-starlette==1.0.0
-flask==3.1.2
-python-dotenv==1.2.1
+# A2A Multi-Agent System Dependencies
+# 阶段 -1: GLM-5.1 + DeepSeek + MiniMax（Claude 已移除）
+# 安装入口: pip install -r requirements.txt
+# 或使用 pyproject.toml: pip install -e .
+
+# 核心 A2A 协议
+a2a-sdk[http-server]>=1.0.0
+
+# Web 框架
+flask>=3.0.0
+starlette>=0.46.0
+uvicorn>=0.34.0
+sse-starlette>=2.0.0
+
+# HTTP 客户端
+httpx>=0.28.1
+
+# 序列化
+protobuf>=5.0.0
+
+# 环境变量
+python-dotenv>=1.1.0
+
+# 阶段 1+ 启用（opencode 集成）：
+# opencode-a2a>=0.3.0
+# mcp>=1.0.0

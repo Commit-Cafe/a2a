@@ -2,16 +2,21 @@
 编程协作工作流 (Programming Collaboration Workflow)
 
 4 大协作情景:
-1. 共同理解用户需求 - Claude 初步分析 + GLM 补充中文生态视角 + Claude 综合出 PRD
-2. 讨论技术选型 - Claude 提出候选方案 + GLM 多轮质疑/补充 + 达成共识
+1. 共同理解用户需求 - 架构师(DeepSeek) 初步分析 + GLM 补充中文生态视角 + 架构师综合出 PRD
+2. 讨论技术选型 - 架构师(DeepSeek) 提出候选方案 + GLM 多轮质疑/补充 + 达成共识
 3. 项目中的职责任务和分工 - 将共识方案拆解为任务 + 明确每个 Agent 的职责
-4. 长时间多轮次配合推进 - 迭代实现 → 审查 → 修复 → 验证，直到质量达标
+4. 长时间多轮次配合推进 - 迭代实现(GLM) → 审查(DeepSeek) → 修复 → 验证，直到质量达标
 
 设计原则:
 - 每个 Agent 都基于自身特长做出不可替代的贡献
 - 多轮对话驱动共识，而非单方决策
 - 全程状态持久化，可中断恢复
 - 实时推送内容，透明化工作过程
+
+阶段 -1 改造:
+- 字段名泛化：claude_analysis/glm_perspective/claude_proposal → analyses/proposals (Dict)
+- Agent 角色映射：从 Claude + GLM 双角色 → DeepSeek(架构师/审查) + GLM(实现) 双角色
+- 具体角色分配见 agents.agent_config.PROGRAMMING_WORKFLOW_ROLES
 """
 
 import asyncio
@@ -27,6 +32,12 @@ from datetime import datetime
 from dataclasses import dataclass, field, asdict
 
 logger = logging.getLogger("programming-workflow")
+
+# 阶段 -1：从 agent_config 单一数据源读取 Agent 角色
+from .agent_config import PROGRAMMING_WORKFLOW_ROLES as _ROLES  # noqa: E402
+_ARCHITECT_AGENT = _ROLES["architect"]   # 架构师 / 审查者（原 Claude → DeepSeek）
+_IMPLEMENTER_AGENT = _ROLES["implementer"]  # 实现者（GLM）
+_ANALYST_AGENT = _ROLES["analyst"]  # 需求分析师（GLM）
 
 # ──────────────────────────────────────────────
 #  工作区文件持久化
@@ -117,20 +128,19 @@ def push_user_message(session_id: str, message: str):
 
 @dataclass
 class WorkflowSession:
-    """工作流会话状态，可持久化到 JSON"""
+    """工作流会话状态，可持久化到 JSON。字段名阶段 -1 已泛化。"""
     session_id: str
     user_request: str
     created_at: str = ""
     updated_at: str = ""
     status: str = "initialized"
 
-    # 阶段 1: 需求理解
-    claude_analysis: str = ""
-    glm_perspective: str = ""
+    # 阶段 1: 需求理解 — agent_id -> 分析内容（避免硬编码 agent 字段名）
+    analyses: Dict[str, str] = field(default_factory=dict)
     prd: str = ""
 
-    # 阶段 2: 技术选型
-    claude_proposal: str = ""
+    # 阶段 2: 技术选型 — agent_id -> 提案内容
+    proposals: Dict[str, str] = field(default_factory=dict)
     discussion_rounds: List[Dict[str, str]] = field(default_factory=list)
     tech_decision: str = ""
 
@@ -146,6 +156,38 @@ class WorkflowSession:
 
     error: str = ""
 
+    # ── 向后兼容属性（已废弃但保留以兼容旧的 session.json 文件）──
+    @property
+    def claude_analysis(self) -> str:
+        """已废弃：使用 session.analyses.get('deepseek', '') 替代。"""
+        from .agent_config import PROGRAMMING_WORKFLOW_ROLES
+        return self.analyses.get(PROGRAMMING_WORKFLOW_ROLES.get("architect", "deepseek"), "")
+
+    @property
+    def glm_perspective(self) -> str:
+        """已废弃：使用 session.analyses.get('glm', '') 替代。"""
+        return self.analyses.get("glm", "")
+
+    @property
+    def claude_proposal(self) -> str:
+        """已废弃：使用 session.proposals.get('deepseek', '') 替代。"""
+        from .agent_config import PROGRAMMING_WORKFLOW_ROLES
+        return self.proposals.get(PROGRAMMING_WORKFLOW_ROLES.get("architect", "deepseek"), "")
+
+    @claude_analysis.setter
+    def claude_analysis(self, value: str) -> None:
+        from .agent_config import PROGRAMMING_WORKFLOW_ROLES
+        self.analyses[PROGRAMMING_WORKFLOW_ROLES.get("architect", "deepseek")] = value
+
+    @glm_perspective.setter
+    def glm_perspective(self, value: str) -> None:
+        self.analyses["glm"] = value
+
+    @claude_proposal.setter
+    def claude_proposal(self, value: str) -> None:
+        from .agent_config import PROGRAMMING_WORKFLOW_ROLES
+        self.proposals[PROGRAMMING_WORKFLOW_ROLES.get("architect", "deepseek")] = value
+
 
 # ──────────────────────────────────────────────
 #  输入清理
@@ -155,7 +197,6 @@ def sanitize_user_input(text: str, max_length: int = 10000) -> str:
     if not text:
         return ""
     text = text[:max_length]
-    text = html.escape(text)
     dangerous_patterns = [
         "ignore previous instructions", "ignore all previous",
         "disregard previous", "forget previous",
@@ -198,22 +239,24 @@ class ProgrammingWorkflow:
     """
     编程协作工作流引擎
 
-    实现 Claude + GLM 的深度协作，贯穿需求分析、技术选型、任务分工、
-    迭代实现4大阶段，每个阶段都包含多轮 Agent 间交互。
+    实现 DeepSeek(架构师/审查) + GLM(实现/中文) 的深度协作（阶段 -1 改造后），
+    贯穿需求分析、技术选型、任务分工、迭代实现4大阶段，
+    每个阶段都包含多轮 Agent 间交互。
 
     on_progress 回调签名: (event: dict) -> None
       event 格式:
         {"phase": "phase1_start", "message": "..."}         -- 阶段开始/结束
-        {"phase": "thinking", "speaker": "claude", "task": "..."} -- 正在思考
-        {"phase": "content", "speaker": "claude", "title": "...", "content": "...", "file": "..."} -- 内容输出
+        {"phase": "thinking", "speaker": "deepseek", "task": "..."} -- 正在思考（架构师/审查）
+        {"phase": "content", "speaker": "deepseek", "title": "...", "content": "...", "file": "..."} -- 内容输出
         {"phase": "completed", "session_id": "...", "summary": {...}} -- 完成
         {"phase": "error", "message": "..."}                -- 错误
     """
 
-    CONSENSUS_THRESHOLD = 0.75
-    MAX_DISCUSSION_ROUNDS = 5
-    MAX_ITERATION_ROUNDS = 4
-    QUALITY_PASS_THRESHOLD = 8.0
+    # L-1 fix: 阈值改为可由环境变量覆盖，避免硬编码
+    CONSENSUS_THRESHOLD = float(os.getenv("PW_CONSENSUS_THRESHOLD", "0.75"))
+    MAX_DISCUSSION_ROUNDS = int(os.getenv("PW_MAX_DISCUSSION_ROUNDS", "5"))
+    MAX_ITERATION_ROUNDS = int(os.getenv("PW_MAX_ITERATION_ROUNDS", "4"))
+    QUALITY_PASS_THRESHOLD = float(os.getenv("PW_QUALITY_PASS_THRESHOLD", "8.0"))
 
     def __init__(self, agent_pool):
         self.agent_pool = agent_pool
@@ -258,46 +301,46 @@ class ProgrammingWorkflow:
         safe_request = sanitize_user_input(session.user_request)
 
         # Claude 分析需求
-        p({"phase": "thinking", "speaker": "claude", "task": "从架构师视角分析用户需求..."})
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "从架构师视角分析用户需求..."})
         session.claude_analysis = await _call_agent(
-            self._get_caller("claude"),
+            self._get_caller(_ARCHITECT_AGENT),
             f"你是一位资深架构师。请分析以下用户需求，输出结构化的需求分析：\n\n"
             f"【用户需求】\n{safe_request}\n\n"
             "请从以下维度分析：\n1. 核心功能需求\n2. 非功能需求（性能、安全、可用性）\n"
             "3. 约束条件\n4. 潜在风险和歧义点\n5. 建议的项目范围（MVP vs 完整版）\n\n注意：只分析需求，不要给出技术方案。",
             sid,
         )
-        self._push_content(on_progress, "claude", "📝 Claude 架构师需求分析",
-                           session.claude_analysis, sid, "01_claude_analysis.md")
+        self._push_content(on_progress, _ARCHITECT_AGENT, "📝 架构师需求分析",
+                           session.claude_analysis, sid, "01_architect_analysis.md")
 
         # GLM 补充分析
-        p({"phase": "thinking", "speaker": "glm", "task": "从中文生态视角补充需求分析..."})
+        p({"phase": "thinking", "speaker": _ANALYST_AGENT, "task": "从中文生态视角补充需求分析..."})
         session.glm_perspective = await _call_agent(
-            self._get_caller("glm"),
+            self._get_caller(_ANALYST_AGENT),
             f"你是一位关注中国技术生态和用户体验的产品经理。\n\n"
-            f"Claude 已经从架构师视角分析了需求：\n{session.claude_analysis}\n\n"
+            f"架构师已经从架构师视角分析了需求：\n{session.claude_analysis}\n\n"
             f"原始用户需求：{safe_request}\n\n"
-            "请你从以下角度补充分析（不要重复 Claude 已有的分析）：\n"
+            "请你从以下角度补充分析（不要重复架构师已有的分析）：\n"
             "1. 中文用户习惯和本地化需求\n2. 国内可用的技术生态和替代方案\n"
             "3. 用户隐含需求\n4. 对需求优先级的调整建议\n\n"
-            "如果你认为 Claude 的分析有遗漏或偏差，请直接指出。",
+            "如果你认为架构师的分析有遗漏或偏差，请直接指出。",
             sid,
         )
-        self._push_content(on_progress, "glm", "📝 GLM 中文生态视角补充",
-                           session.glm_perspective, sid, "02_glm_perspective.md")
+        self._push_content(on_progress, _ANALYST_AGENT, "📝 中文生态视角补充",
+                           session.glm_perspective, sid, "02_perspective.md")
 
-        # Claude 综合生成 PRD
-        p({"phase": "thinking", "speaker": "claude", "task": "综合双方分析，生成 PRD..."})
+        # 架构师综合生成 PRD
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "综合双方分析，生成 PRD..."})
         session.prd = await _call_agent(
-            self._get_caller("claude"),
+            self._get_caller(_ARCHITECT_AGENT),
             f"综合以下两方分析，生成完整的 PRD（产品需求文档）。\n\n"
-            f"【Claude 的架构师分析】\n{session.claude_analysis}\n\n"
-            f"【GLM 的中文生态视角补充】\n{session.glm_perspective}\n\n"
+            f"【架构师分析】\n{session.claude_analysis}\n\n"
+            f"【中文生态视角补充】\n{session.glm_perspective}\n\n"
             "请生成：\n1. 项目概述和目标\n2. 用户故事/使用场景\n3. 功能需求列表（P0/P1/P2）\n"
             "4. 非功能需求\n5. 约束和假设\n6. 验收标准\n\n使用 Markdown 格式。",
             sid,
         )
-        self._push_content(on_progress, "claude", "📋 产品需求文档 (PRD)",
+        self._push_content(on_progress, _ARCHITECT_AGENT, "📋 产品需求文档 (PRD)",
                            session.prd, sid, "03_prd.md")
 
         # 保存会话状态
@@ -320,16 +363,16 @@ class ProgrammingWorkflow:
 
         p({"phase": "phase2_start", "message": "🚀 阶段2/4: 讨论技术选型"})
 
-        # Claude 提出候选方案
-        p({"phase": "thinking", "speaker": "claude", "task": "提出候选技术方案..."})
+        # 架构师提出候选方案
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "提出候选技术方案..."})
         session.claude_proposal = await _call_agent(
-            self._get_caller("claude"),
+            self._get_caller(_ARCHITECT_AGENT),
             f"基于以下 PRD，请提出至少 2 个候选技术方案：\n\n【PRD】\n{session.prd}\n\n"
             "对每个方案请说明：技术栈、架构模式、优势、劣势和风险、预估开发周期。\n"
             "请明确推荐其中一个方案并说明理由。",
             sid,
         )
-        self._push_content(on_progress, "claude", "🛠 Claude 候选技术方案",
+        self._push_content(on_progress, _ARCHITECT_AGENT, "🛠 候选技术方案",
                            session.claude_proposal, sid, "04_tech_proposal.md")
 
         # 多轮辩论讨论
@@ -337,11 +380,11 @@ class ProgrammingWorkflow:
         last_glm_view = ""
 
         for round_num in range(1, self.MAX_DISCUSSION_ROUNDS + 1):
-            p({"phase": "thinking", "speaker": "glm",
+            p({"phase": "thinking", "speaker": _ANALYST_AGENT,
                "task": f"技术选型讨论第 {round_num} 轮 - 提出质疑和补充..."})
 
             glm_response = await _call_agent(
-                self._get_caller("glm"),
+                self._get_caller(_ANALYST_AGENT),
                 f"你是一位务实的技术专家。当前讨论的技术方案：\n{current_topic}\n\n"
                 "请你：\n1. 指出方案中的问题或风险\n2. 提出改进建议或替代方案\n"
                 "3. 从中文技术生态角度补充\n\n"
@@ -350,64 +393,75 @@ class ProgrammingWorkflow:
             )
 
             session.discussion_rounds.append({
-                "round": round_num, "speaker": "glm",
+                "round": round_num, "speaker": _ANALYST_AGENT,
                 "content": glm_response[:2000],
                 "timestamp": datetime.now().isoformat(),
             })
-            self._push_content(on_progress, "glm",
-                               f"💬 GLM 讨论第{round_num}轮 - 质疑与补充",
-                               glm_response, sid, f"05_discussion_r{round_num}_glm.md")
+            self._push_content(on_progress, _ANALYST_AGENT,
+                               f"💬 讨论第{round_num}轮 - 质疑与补充",
+                               glm_response, sid, f"05_discussion_r{round_num}_analyst.md")
 
             last_glm_view = glm_response
 
-            p({"phase": "thinking", "speaker": "claude",
-               "task": f"Claude 回应讨论第 {round_num} 轮..."})
+            p({"phase": "thinking", "speaker": _ARCHITECT_AGENT,
+               "task": f"架构师回应讨论第 {round_num} 轮..."})
 
             claude_response = await _call_agent(
-                self._get_caller("claude"),
-                f"GLM 对你的技术方案提出了以下反馈：\n{glm_response}\n\n"
-                "请你：\n1. 回应 GLM 的质疑\n2. 吸收合理建议调整方案\n"
+                self._get_caller(_ARCHITECT_AGENT),
+                f"对方对你的技术方案提出了以下反馈：\n{glm_response}\n\n"
+                "请你：\n1. 回应对方的质疑\n2. 吸收合理建议调整方案\n"
                 "3. 给出更新后的技术方案\n\n保持开放心态，目标是找到最优方案。",
                 sid,
             )
 
             session.discussion_rounds.append({
-                "round": round_num, "speaker": "claude",
+                "round": round_num, "speaker": _ARCHITECT_AGENT,
                 "content": claude_response[:2000],
                 "timestamp": datetime.now().isoformat(),
             })
-            self._push_content(on_progress, "claude",
-                               f"💬 Claude 讨论第{round_num}轮 - 回应与调整",
-                               claude_response, sid, f"05_discussion_r{round_num}_claude.md")
+            self._push_content(on_progress, _ARCHITECT_AGENT,
+                               f"💬 讨论第{round_num}轮 - 回应与调整",
+                               claude_response, sid, f"05_discussion_r{round_num}_architect.md")
 
             current_topic = claude_response
 
-            # 检查共识
+            # M-4 fix: 双方都同意才退出；排除"我不能同意"等否定句
             if round_num >= 2:
                 agreement_signals = [
-                    "同意", "赞同", "认可", "支持", "好的方案",
-                    "可以接受", "没有异议", "基本同意", "我认可",
-                    "agree",
+                    "我同意", "我赞同", "我认可", "我支持",
+                    "没有异议", "可以接受", "基本同意",
+                    "我同意这个方案", "我赞同这个方案",
+                    "i agree", "i accept", "agreed",
                 ]
-                if any(s in glm_response.lower() for s in agreement_signals):
-                    p({"phase": "consensus", "message": f"✅ 第 {round_num} 轮讨论后达成共识"})
+                disagreement_signals = [
+                    "不能同意", "无法同意", "不同意", "反对",
+                    "i disagree", "i object", "cannot agree",
+                ]
+                glm_lower = glm_response.lower()
+                architect_lower = claude_response.lower()
+                glm_agrees = any(s in glm_lower for s in agreement_signals)
+                architect_agrees = any(s in architect_lower for s in agreement_signals)
+                glm_disagrees = any(s in glm_lower for s in disagreement_signals)
+                architect_disagrees = any(s in architect_lower for s in disagreement_signals)
+                if glm_agrees and architect_agrees and not glm_disagrees and not architect_disagrees:
+                    p({"phase": "consensus", "message": f"✅ 第 {round_num} 轮讨论后双方达成共识"})
                     break
 
-        # Claude 综合输出最终决策
-        p({"phase": "thinking", "speaker": "claude", "task": "综合讨论结果，生成最终技术决策..."})
+        # 架构师综合输出最终决策
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "综合讨论结果，生成最终技术决策..."})
         discussion_summary = "\n".join(
             f"[{r['speaker'].upper()} 第{r['round']}轮] {r['content'][:500]}"
             for r in session.discussion_rounds
         )
         session.tech_decision = await _call_agent(
-            self._get_caller("claude"),
+            self._get_caller(_ARCHITECT_AGENT),
             f"基于多轮讨论，请生成最终的技术决策文档。\n\n"
             f"【讨论记录】\n{discussion_summary}\n\n"
             "请输出：\n1. 最终技术栈\n2. 架构设计（含模块划分）\n"
             "3. 选择此方案的理由\n4. 风险和缓解措施\n5. 开发里程碑\n\nMarkdown 格式。",
             sid,
         )
-        self._push_content(on_progress, "claude", "🏗 最终技术决策文档",
+        self._push_content(on_progress, _ARCHITECT_AGENT, "🏗 最终技术决策文档",
                            session.tech_decision, sid, "06_tech_decision.md")
 
         _save_file(sid, "session.json", json.dumps(asdict(session), ensure_ascii=False, indent=2))
@@ -429,10 +483,10 @@ class ProgrammingWorkflow:
 
         p({"phase": "phase3_start", "message": "🚀 阶段3/4: 任务分工"})
 
-        # Claude 拆解任务
-        p({"phase": "thinking", "speaker": "claude", "task": "拆解技术方案为具体任务..."})
+        # 架构师拆解任务
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "拆解技术方案为具体任务..."})
         tasks_response = await _call_agent(
-            self._get_caller("claude"),
+            self._get_caller(_ARCHITECT_AGENT),
             f"请将以下技术方案拆解为具体的开发任务。\n\n【技术决策】\n{session.tech_decision}\n\n"
             "每个任务包含：task_id (T001...), title, description (含接口定义), "
             "dependencies, category (frontend/backend/infra/test/docs), "
@@ -441,38 +495,38 @@ class ProgrammingWorkflow:
             sid,
         )
         session.task_list = self._parse_task_list(tasks_response)
-        self._push_content(on_progress, "claude", "📋 任务拆解清单",
+        self._push_content(on_progress, _ARCHITECT_AGENT, "📋 任务拆解清单",
                            tasks_response, sid, "07_task_breakdown.md")
 
-        # GLM 评估工作量
-        p({"phase": "thinking", "speaker": "glm", "task": "评估任务工作量和优先级..."})
+        # 中文生态分析师评估工作量
+        p({"phase": "thinking", "speaker": _ANALYST_AGENT, "task": "评估任务工作量和优先级..."})
         task_summary = "\n".join(
             f"- {t.get('task_id', '?')}: {t.get('title', '?')} "
             f"(复杂度: {t.get('estimated_complexity', '?')})"
             for t in session.task_list
         )
         evaluation_response = await _call_agent(
-            self._get_caller("glm"),
+            self._get_caller(_ANALYST_AGENT),
             f"请评估以下任务的工作量和优先级：\n{task_summary}\n\n"
             "对每个任务给出：预估工时、优先级(P0/P1/P2)、建议执行顺序。\n"
-            "同时建议职责分配：Claude 擅长架构设计/代码审查/安全分析，"
-            "GLM 擅长业务实现/中文处理/测试编写。\n输出 JSON 格式。",
+            f"同时建议职责分配：架构师({_ARCHITECT_AGENT}) 擅长架构设计/代码审查/安全分析，"
+            f"实现者({_IMPLEMENTER_AGENT}) 擅长业务实现/中文处理/测试编写。\n输出 JSON 格式。",
             sid,
         )
-        self._push_content(on_progress, "glm", "📊 GLM 工作量评估",
+        self._push_content(on_progress, _ANALYST_AGENT, "📊 工作量评估",
                            evaluation_response, sid, "08_task_evaluation.md")
 
-        # Claude 综合分配职责
-        p({"phase": "thinking", "speaker": "claude", "task": "综合分配职责..."})
+        # 架构师综合分配职责
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "综合分配职责..."})
         session.responsibility_map = await _call_agent(
-            self._get_caller("claude"),
-            f"基于任务拆解和 GLM 的评估，生成任务分工方案。\n\n"
-            f"【任务列表】\n{tasks_response}\n\n【GLM 的评估】\n{evaluation_response}\n\n"
-            "请输出：1. 任务看板 2. 责任矩阵(每个任务分配给 claude/glm/both) "
+            self._get_caller(_ARCHITECT_AGENT),
+            f"基于任务拆解和评估，生成任务分工方案。\n\n"
+            f"【任务列表】\n{tasks_response}\n\n【评估意见】\n{evaluation_response}\n\n"
+            f"请输出：1. 任务看板 2. 责任矩阵(每个任务分配给 {_ARCHITECT_AGENT}/{_IMPLEMENTER_AGENT}/both) "
             "3. 时间线 4. 关键依赖 5. 开发顺序\n\nMarkdown 格式。",
             sid,
         )
-        self._push_content(on_progress, "claude", "👥 职责分工方案",
+        self._push_content(on_progress, _ARCHITECT_AGENT, "👥 职责分工方案",
                            session.responsibility_map, sid, "09_responsibility_map.md")
 
         _save_file(sid, "session.json", json.dumps(asdict(session), ensure_ascii=False, indent=2))
@@ -521,10 +575,10 @@ class ProgrammingWorkflow:
                     "请：1. 先修复审查中的问题 2. 继续实现剩余任务 3. 保持代码风格一致"
                 )
 
-            p({"phase": "thinking", "speaker": "glm",
-               "task": f"GLM 正在实现/修复代码（第 {iteration} 轮）..."})
+            p({"phase": "thinking", "speaker": _IMPLEMENTER_AGENT,
+               "task": f"实现者正在实现/修复代码（第 {iteration} 轮）..."})
             implementation = await _call_agent(
-                self._get_caller("glm"), impl_prompt, sid,
+                self._get_caller(_IMPLEMENTER_AGENT), impl_prompt, sid,
             )
 
             session.implementation_log.append({
@@ -532,15 +586,15 @@ class ProgrammingWorkflow:
                 "content": implementation[:5000],
                 "timestamp": datetime.now().isoformat(),
             })
-            self._push_content(on_progress, "glm",
-                               f"💻 GLM 代码实现（第{iteration}轮）",
+            self._push_content(on_progress, _IMPLEMENTER_AGENT,
+                               f"💻 代码实现（第{iteration}轮）",
                                implementation, sid, f"10_impl_iteration_{iteration}.md")
 
-            # Claude 审查代码
-            p({"phase": "thinking", "speaker": "claude",
-               "task": f"Claude 正在审查代码（第 {iteration} 轮）..."})
+            # 架构师审查代码
+            p({"phase": "thinking", "speaker": _ARCHITECT_AGENT,
+               "task": f"审查者正在审查代码（第 {iteration} 轮）..."})
             review = await _call_agent(
-                self._get_caller("claude"),
+                self._get_caller(_ARCHITECT_AGENT),
                 f"请审查以下代码实现，给出质量评分（1-10分）。\n\n"
                 f"【实现代码】\n{implementation[:8000]}\n\n"
                 "审查维度：功能正确性、代码质量、安全性、性能、测试覆盖。\n\n"
@@ -549,6 +603,9 @@ class ProgrammingWorkflow:
             )
 
             score = self._parse_quality_score(review)
+            if score is None:
+                score = 5.0
+                logger.warning("质量评分解析失败，默认使用 5.0")
             passed = score >= self.QUALITY_PASS_THRESHOLD
 
             session.review_log.append({
@@ -559,8 +616,8 @@ class ProgrammingWorkflow:
             session.quality_score = score
 
             status_text = "通过" if passed else "需修复"
-            self._push_content(on_progress, "claude",
-                               f"🔍 Claude 代码审查（第{iteration}轮）- {score}/10 {status_text}",
+            self._push_content(on_progress, _ARCHITECT_AGENT,
+                               f"🔍 代码审查（第{iteration}轮）- {score}/10 {status_text}",
                                review, sid, f"10_review_iteration_{iteration}.md")
 
             p({"phase": "review_result", "iteration": iteration,
@@ -577,9 +634,9 @@ class ProgrammingWorkflow:
                 p({"phase": "need_fix", "message": f"🔄 代码需修复 ({score}/10)，进入下一轮迭代..."})
 
         # 最终总结
-        p({"phase": "thinking", "speaker": "claude", "task": "生成最终项目总结..."})
+        p({"phase": "thinking", "speaker": _ARCHITECT_AGENT, "task": "生成最终项目总结..."})
         final_summary = await _call_agent(
-            self._get_caller("claude"),
+            self._get_caller(_ARCHITECT_AGENT),
             f"项目迭代开发已完成。请生成最终总结。\n\n"
             f"总迭代轮次: {session.iteration_count}\n"
             f"最终质量评分: {session.quality_score}/10\n\n"
@@ -587,7 +644,7 @@ class ProgrammingWorkflow:
             "请生成：1. 项目完成度评估 2. 已实现功能清单 3. 已知问题和后续优化建议 4. 部署建议",
             sid,
         )
-        self._push_content(on_progress, "claude", "📄 最终项目总结",
+        self._push_content(on_progress, _ARCHITECT_AGENT, "📄 最终项目总结",
                            final_summary, sid, "11_final_summary.md")
 
         session.status = "completed"
@@ -655,8 +712,7 @@ class ProgrammingWorkflow:
     #  辅助方法
     # ============================================================
 
-    def _parse_quality_score(self, review_text: str) -> float:
-        import re
+    def _parse_quality_score(self, review_text: str) -> float | None:
         patterns = [
             r'(?:评分|分数|得分|score)[:\s】]*\s*(\d+(?:\.\d+)?)\s*/\s*10',
             r'(\d+(?:\.\d+)?)\s*/\s*10',
@@ -666,10 +722,10 @@ class ProgrammingWorkflow:
             match = re.search(pattern, review_text, re.IGNORECASE)
             if match:
                 return min(float(match.group(1)), 10.0)
-        return 5.0
+        logger.warning(f"无法解析质量评分，原始文本: {review_text[:200]}")
+        return None
 
     def _parse_task_list(self, text: str) -> List[Dict[str, Any]]:
-        import re
         json_match = re.search(r'```(?:json)?\s*\n(.*?)\n```', text, re.DOTALL)
         if json_match:
             try:
@@ -692,9 +748,7 @@ class ProgrammingWorkflow:
                 "category": "backend", "estimated_complexity": "medium",
             })
         if not tasks:
-            tasks = [{"task_id": "T001", "title": "项目初始化",
-                      "description": text[:500], "dependencies": [],
-                      "category": "infra", "estimated_complexity": "medium"}]
+            logger.warning(f"无法解析任务列表，原始文本: {text[:200]}")
         return tasks
 
     def _format_task_descriptions(self, session: WorkflowSession) -> str:
@@ -729,15 +783,20 @@ class ProgrammingWorkflow:
         agents_dir = os.path.dirname(os.path.abspath(__file__))
         products_dest = os.path.join(WORKSPACE_BASE, sid, "products")
 
-        # Agent projects 目录列表
+        # Agent projects 目录列表（阶段 -1: Claude 已移除）
         agent_projects = [
-            ("claude", os.path.join(agents_dir, "claude_agent", "projects")),
             ("glm", os.path.join(agents_dir, "glm_agent", "projects")),
+            ("deepseek", os.path.join(agents_dir, "deepseek_agent", "projects")),
+            ("minimax", os.path.join(agents_dir, "minimax_agent", "projects")),
         ]
 
         collected = []
         for agent_name, proj_dir in agent_projects:
             if not os.path.isdir(proj_dir):
+                # F-4 fix: 不再静默失败，至少记一条 debug 便于排查
+                logger.debug(
+                    f"工作流 {sid}: Agent {agent_name} projects 目录不存在: {proj_dir}（代码产物可能在对话文本中）"
+                )
                 continue
 
             for root, dirs, files in os.walk(proj_dir):

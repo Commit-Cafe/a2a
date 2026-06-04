@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="A2A Multi-Agent System — GLM-5.1 / DeepSeek / MiniMax 协作编排" />
+    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f8f9fa" media="(prefers-color-scheme: light)" />
+    <title>A2A Multi-Agent System</title>
+
+    <!-- Geist Sans + Geist Mono via @fontsource (Vite bundles them, no external CDN, fast + offline) -->
+    <style>
+      /* Hide until fonts load to avoid FOUT */
+      html:not(.fonts-ready) body { visibility: hidden; }
+    </style>
+    <script>
+      (() => {
+        if (localStorage.getItem('a2a.theme')) return;
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        if (mq.matches) document.documentElement.setAttribute('data-theme', 'dark');
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-CoB4S4SM.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-marked-B_4nsbtr.js">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-L_FIAW-0.js">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-vue-C9BGVFIZ.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-DQ-qKSyR.css">
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript>
+      <p style="padding: 2rem; font-family: system-ui;">
+        A2A Multi-Agent System requires JavaScript. 请启用 JavaScript 后再访问。
+      </p>
+    </noscript>
+  </body>
+</html>

@@ -1,0 +1,146 @@
+# A2A Multi-Agent System — Docker Compose 编排
+#
+# 架构说明：
+#   - 3 个 opencode 进程在宿主机运行（Go 二进制，需模型 API 密钥）
+#   - 3 个 opencode-a2a 容器（A2A Server，连接宿主机 opencode）
+#   - 1 个 Flask Web UI 容器（编排入口）
+#
+# 前置条件：
+#   1. 宿主机已启动 3 个 opencode serve（端口 4096/4097/4098）
+#   2. 复制 .env.docker 为 .env 并填入 API 密钥
+#
+# 启动：docker compose up --build -d
+# 停止：docker compose down
+# 日志：docker compose logs -f
+# 状态：docker compose ps
+
+services:
+  # ═══════════════════════════════════════════════
+  # opencode-a2a: GLM Agent (A2A Server)
+  # ═══════════════════════════════════════════════
+  oc-a2a-glm:
+    build:
+      context: .
+      dockerfile: Dockerfile.opencode-a2a
+    container_name: a2a-glm
+    ports:
+      - "11001:11001"
+    environment:
+      A2A_HOST: "0.0.0.0"
+      A2A_PORT: "11001"
+      A2A_PUBLIC_URL: "http://host.docker.internal:11001"
+      A2A_TITLE: "GLM-Agent"
+      A2A_STATIC_AUTH_CREDENTIALS: '[{"scheme":"bearer","token":"${GLM_A2A_TOKEN:-dev-poc-token-001}","principal":"glm-agent"}]'
+      OPENCODE_BASE_URL: "http://host.docker.internal:4096"
+      OPENCODE_WORKSPACE_ROOT: "/workspace"
+      A2A_STREAM_SSE_PING_SECONDS: "15"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:11001/.well-known/agent-card.json')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ═══════════════════════════════════════════════
+  # opencode-a2a: DeepSeek Agent (A2A Server)
+  # ═══════════════════════════════════════════════
+  oc-a2a-deepseek:
+    build:
+      context: .
+      dockerfile: Dockerfile.opencode-a2a
+    container_name: a2a-deepseek
+    ports:
+      - "11002:11002"
+    environment:
+      A2A_HOST: "0.0.0.0"
+      A2A_PORT: "11002"
+      A2A_PUBLIC_URL: "http://host.docker.internal:11002"
+      A2A_TITLE: "DeepSeek-Agent"
+      A2A_STATIC_AUTH_CREDENTIALS: '[{"scheme":"bearer","token":"${DEEPSEEK_A2A_TOKEN:-dev-poc-token-002}","principal":"deepseek-agent"}]'
+      OPENCODE_BASE_URL: "http://host.docker.internal:4097"
+      OPENCODE_WORKSPACE_ROOT: "/workspace"
+      A2A_STREAM_SSE_PING_SECONDS: "15"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:11002/.well-known/agent-card.json')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ═══════════════════════════════════════════════
+  # opencode-a2a: MiniMax Agent (A2A Server)
+  # ═══════════════════════════════════════════════
+  oc-a2a-minimax:
+    build:
+      context: .
+      dockerfile: Dockerfile.opencode-a2a
+    container_name: a2a-minimax
+    ports:
+      - "11003:11003"
+    environment:
+      A2A_HOST: "0.0.0.0"
+      A2A_PORT: "11003"
+      A2A_PUBLIC_URL: "http://host.docker.internal:11003"
+      A2A_TITLE: "MiniMax-Agent"
+      A2A_STATIC_AUTH_CREDENTIALS: '[{"scheme":"bearer","token":"${MINIMAX_A2A_TOKEN:-dev-poc-token-003}","principal":"minimax-agent"}]'
+      OPENCODE_BASE_URL: "http://host.docker.internal:4098"
+      OPENCODE_WORKSPACE_ROOT: "/workspace"
+      A2A_STREAM_SSE_PING_SECONDS: "15"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:11003/.well-known/agent-card.json')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ═══════════════════════════════════════════════
+  # Flask Web UI (Orchestrator)
+  # ═══════════════════════════════════════════════
+  web-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: a2a-web-ui
+    ports:
+      - "7860:7860"
+    environment:
+      MOCK_MODE: "${MOCK_MODE:-false}"
+      WEB_UI_PORT: "7860"
+      GLM_API_KEY: "${GLM_API_KEY:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      MINIMAX_API_KEY: "${MINIMAX_API_KEY:-}"
+      GLM_A2A_TOKEN: "${GLM_A2A_TOKEN:-dev-poc-token-001}"
+      DEEPSEEK_A2A_TOKEN: "${DEEPSEEK_A2A_TOKEN:-dev-poc-token-002}"
+      MINIMAX_A2A_TOKEN: "${MINIMAX_A2A_TOKEN:-dev-poc-token-003}"
+      # Agent 连接地址（容器内通过 Docker 服务名访问 opencode-a2a 容器）
+      GLM_AGENT_URL: "http://oc-a2a-glm:11001"
+      DEEPSEEK_AGENT_URL: "http://oc-a2a-deepseek:11002"
+      MINIMAX_AGENT_URL: "http://oc-a2a-minimax:11003"
+      GLM_AGENT_PORT: "11001"
+      DEEPSEEK_AGENT_PORT: "11002"
+      MINIMAX_AGENT_PORT: "11003"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      oc-a2a-glm:
+        condition: service_healthy
+      oc-a2a-deepseek:
+        condition: service_healthy
+      oc-a2a-minimax:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

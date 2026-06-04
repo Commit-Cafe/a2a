@@ -1,0 +1,10 @@
+@echo off
+set A2A_HOST=127.0.0.1
+set A2A_PORT=11003
+set A2A_PUBLIC_URL=http://127.0.0.1:11003
+set A2A_TITLE=MiniMax-Agent
+set A2A_STATIC_AUTH_CREDENTIALS=[{"scheme":"bearer","token":"dev-poc-token-003","principal":"minimax-agent"}]
+set OPENCODE_BASE_URL=http://127.0.0.1:4098
+set OPENCODE_WORKSPACE_ROOT=D:\trae_Dproject3\a2a-project\a2a-agents
+set A2A_STREAM_SSE_PING_SECONDS=15
+opencode-a2a serve

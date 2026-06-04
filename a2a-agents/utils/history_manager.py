@@ -5,10 +5,13 @@
 """
 
 import json
+import logging
 import os
 from datetime import datetime
 from typing import List, Dict, Optional
 from dataclasses import dataclass, asdict
+
+logger = logging.getLogger("history-manager")
 
 
 @dataclass
@@ -178,8 +181,7 @@ class HistoryManager:
                         "message_count": len(data["messages"])
                     })
                 except (json.JSONDecodeError, KeyError, IOError) as e:
-                    # 跳过损坏的文件
-                    print(f"警告: 无法读取会话文件 {filename}: {e}")
+                    logger.warning(f"无法读取会话文件 {filename}: {e}")
                     continue
 
         # 按更新时间倒序排序
@@ -196,7 +198,11 @@ class HistoryManager:
         Returns:
             bool: 是否删除成功
         """
-        file_path = os.path.join(self.storage_dir, f"{session_id}.json")
+        import re
+        safe_id = re.sub(r'[^a-zA-Z0-9_-]', '', session_id)
+        if not safe_id or safe_id != session_id:
+            return False
+        file_path = os.path.join(self.storage_dir, f"{safe_id}.json")
 
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -296,8 +302,7 @@ class HistoryManager:
                             })
                             break
                 except (json.JSONDecodeError, KeyError, IOError) as e:
-                    # 跳过损坏的文件
-                    print(f"警告: 无法读取会话文件 {filename}: {e}")
+                    logger.warning(f"无法读取会话文件 {filename}: {e}")
                     continue
 
         return results

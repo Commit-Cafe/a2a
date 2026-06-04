@@ -14,6 +14,8 @@
   --blue:#3b82f6;--blue-h:#2563eb;--blue-bg:#eff6ff;
   --purple:#8b5cf6;--purple-bg:#faf5ff;--purple-b:#ede9fe;
   --cyan:#06b6d4;--cyan-bg:#ecfeff;--cyan-b:#cffafe;
+  --green:#10b981;--green-bg:#ecfdf5;--green-b:#d1fae5;
+  --orange:#f97316;--orange-bg:#fff7ed;--orange-b:#fed7aa;
   --red:#ef4444;--red-bg:#fef2f2;--red-b:#fecaca;
   --r:12px;
 }
@@ -26,9 +28,19 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 .sidebar-nav{flex:1;padding:10px 8px}
 .nav-btn{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:10px 12px;margin:2px 0;font-size:13.5px;font-weight:500;color:var(--g600);background:transparent;border:none;border-radius:10px;cursor:pointer;transition:all .15s}
 .nav-btn:hover{background:var(--g100);color:var(--g800)}
+.nav-btn.disabled-agent{opacity:0.45;pointer-events:none}
+.agent-toggle-row{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;margin:1px 0;border-radius:8px;font-size:12px;color:var(--g500)}
+.agent-toggle-row .label{display:flex;align-items:center;gap:6px;font-weight:500}
+.toggle-switch{position:relative;width:36px;height:20px;cursor:pointer}
+.toggle-switch input{opacity:0;width:0;height:0}
+.toggle-slider{position:absolute;inset:0;background:var(--g300);border-radius:20px;transition:.2s}
+.toggle-slider:before{content:"";position:absolute;height:16px;width:16px;left:2px;bottom:2px;background:#fff;border-radius:50%;transition:.2s}
+.toggle-switch input:checked+.toggle-slider{background:var(--green)}
+.toggle-switch input:checked+.toggle-slider:before{transform:translateX(16px)}
+.sidebar-divider{height:1px;background:var(--g200);margin:8px 12px}
 .nav-btn.active{background:var(--blue-bg);color:var(--blue);font-weight:600}
 .nav-btn .dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
-.dot-c{background:var(--purple)}.dot-g{background:var(--cyan)}.dot-cg{background:linear-gradient(135deg,var(--purple),var(--cyan))}.dot-w{background:linear-gradient(135deg,#f59e0b,#10b981)}
+.dot-c{background:var(--purple)}.dot-g{background:var(--cyan)}.dot-d{background:var(--green)}.dot-m{background:var(--orange)}.dot-cg{background:linear-gradient(135deg,var(--purple),var(--cyan))}.dot-w{background:linear-gradient(135deg,#f59e0b,#10b981)}
 .sidebar-footer{padding:12px 16px;border-top:1px solid var(--g100);font-size:11px;color:var(--g400);line-height:1.5}
 .main{flex:1;display:flex;flex-direction:column;background:var(--white);min-width:0}
 .page{display:none;flex:1;flex-direction:column;min-height:0}
@@ -45,7 +57,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 .msg-agent{display:flex;justify-content:flex-start;gap:8px}
 .msg-system{display:flex;justify-content:center}
 .avatar{width:32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0;margin-top:2px}
-.av-u{background:var(--blue);color:#fff}.av-c{background:var(--purple);color:#fff}.av-g{background:var(--cyan);color:#fff}
+.av-u{background:var(--blue);color:#fff}.av-c{background:var(--purple);color:#fff}.av-g{background:var(--cyan);color:#fff}.av-d{background:var(--green);color:#fff}.av-m{background:var(--orange);color:#fff}
 .msg-body{max-width:68%;min-width:60px}
 .msg-name{font-size:12px;font-weight:600;color:var(--g700);margin-bottom:3px;display:flex;align-items:center;gap:5px}
 .msg-name-r{justify-content:flex-end}
@@ -54,6 +66,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 .b-u{background:var(--blue);color:#fff;border-bottom-right-radius:4px}
 .b-c{background:var(--purple-bg);color:var(--g800);border:1px solid var(--purple-b);border-bottom-left-radius:4px}
 .b-g{background:var(--cyan-bg);color:var(--g800);border:1px solid var(--cyan-b);border-bottom-left-radius:4px}
+.b-d{background:var(--green-bg);color:var(--g800);border:1px solid var(--green-b);border-bottom-left-radius:4px}
+.b-m{background:var(--orange-bg);color:var(--g800);border:1px solid var(--orange-b);border-bottom-left-radius:4px}
 .b-s{display:inline-block;padding:3px 14px;background:var(--g50);border-radius:20px;border:1px solid var(--g100);color:var(--g500);font-size:12px}
 .b-e{background:var(--red-bg);color:var(--red);border:1px solid var(--red-b);border-radius:var(--r);max-width:80%;text-align:left}
 .bubble p{margin:0 0 8px 0}.bubble p:last-child{margin-bottom:0}
@@ -103,12 +117,20 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
       <p>Multi-Agent Collaboration</p>
     </div>
     <div class="sidebar-nav">
-      <button class="nav-btn active" data-page="claude" onclick="switchPage('claude')"><span class="dot dot-c"></span> Claude 对话</button>
-      <button class="nav-btn" data-page="glm" onclick="switchPage('glm')"><span class="dot dot-g"></span> GLM-5.1 对话</button>
+      <div class="agent-toggle-row"><span class="label"><span class="dot dot-c"></span> Claude</span><label class="toggle-switch"><input type="checkbox" id="toggle-claude" checked onchange="toggleAgent('claude',this.checked)"><span class="toggle-slider"></span></label></div>
+      <button class="nav-btn active" data-page="claude" id="nav-claude" onclick="switchPage('claude')"><span class="dot dot-c"></span> Claude 对话</button>
+      <div class="agent-toggle-row"><span class="label"><span class="dot dot-g"></span> GLM-5.1</span><label class="toggle-switch"><input type="checkbox" id="toggle-glm" checked onchange="toggleAgent('glm',this.checked)"><span class="toggle-slider"></span></label></div>
+      <button class="nav-btn" data-page="glm" id="nav-glm" onclick="switchPage('glm')"><span class="dot dot-g"></span> GLM-5.1 对话</button>
+      <div class="agent-toggle-row"><span class="label"><span class="dot dot-d"></span> DeepSeek</span><label class="toggle-switch"><input type="checkbox" id="toggle-deepseek" checked onchange="toggleAgent('deepseek',this.checked)"><span class="toggle-slider"></span></label></div>
+      <button class="nav-btn" data-page="deepseek" id="nav-deepseek" onclick="switchPage('deepseek')"><span class="dot dot-d"></span> DeepSeek 对话</button>
+      <div class="agent-toggle-row"><span class="label"><span class="dot dot-m"></span> MiniMax</span><label class="toggle-switch"><input type="checkbox" id="toggle-minimax" checked onchange="toggleAgent('minimax',this.checked)"><span class="toggle-slider"></span></label></div>
+      <button class="nav-btn" data-page="minimax" id="nav-minimax" onclick="switchPage('minimax')"><span class="dot dot-m"></span> MiniMax 对话</button>
+      <div class="sidebar-divider"></div>
       <button class="nav-btn" data-page="collab" onclick="switchPage('collab')"><span class="dot dot-cg"></span> 协作空间</button>
       <button class="nav-btn" data-page="workflow" onclick="switchPage('workflow')"><span class="dot dot-w"></span> 编程协作</button>
+      <button class="nav-btn" data-page="orchestrate" onclick="switchPage('orchestrate')"><span class="dot dot-w"></span> 🧠 智能编排</button>
     </div>
-    <div class="sidebar-footer">A2A SDK 1.0 · Flask<br>Claude + GLM-5.1<br>🛠 天气 · GitHub · 搜索 · 代码 · 工作流</div>
+    <div class="sidebar-footer">A2A SDK 1.0 · Flask<br>Claude + GLM-5.1 + DeepSeek<br>🛠 天气 · GitHub · 搜索 · 代码 · 工作流</div>
   </div>
   <div class="main">
     <div class="page active" id="page-claude">
@@ -129,6 +151,24 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
         <button class="send-btn" id="send-glm" onclick="sendChat('glm')">发送</button>
       </div>
     </div>
+    <div class="page" id="page-deepseek">
+      <div class="page-header"><h2>💬 DeepSeek 对话</h2><p>与 DeepSeek 直接对话 · 擅长代码和推理 · 说"让claude去..."或"让glm去..."触发委派</p></div>
+      <div class="chat-box" id="chat-deepseek"><div class="empty"><div class="empty-icon">💬</div><div class="empty-text">输入消息开始对话</div><div class="empty-hint">支持天气查询、GitHub热点、网页搜索、代码执行<br>DeepSeek 尤其擅长代码编写和逻辑推理<br>试试"写一个快速排序算法并分析复杂度"</div></div></div>
+      <div class="input-row">
+        <input id="input-deepseek" placeholder="输入消息，按 Enter 发送..." autocomplete="off" onkeydown="if(event.key==='Enter')sendChat('deepseek')">
+        <button class="stop-btn" id="stop-deepseek" onclick="stopChat('deepseek')">⏹ 停止</button>
+        <button class="send-btn" id="send-deepseek" onclick="sendChat('deepseek')">发送</button>
+      </div>
+    </div>
+    <div class="page" id="page-minimax">
+      <div class="page-header"><h2>💬 MiniMax 对话</h2><p>与 MiniMax 直接对话 · 擅长高级分析、架构设计、英文写作</p></div>
+      <div class="chat-box" id="chat-minimax"><div class="empty"><div class="empty-icon">💬</div><div class="empty-text">输入消息开始对话</div><div class="empty-hint">支持天气查询、GitHub热点、网页搜索、代码执行<br>MiniMax 尤其擅长高级分析与架构设计<br>试试"帮我设计一个可扩展的微服务架构"</div></div></div>
+      <div class="input-row">
+        <input id="input-minimax" placeholder="输入消息，按 Enter 发送..." autocomplete="off" onkeydown="if(event.key==='Enter')sendChat('minimax')">
+        <button class="stop-btn" id="stop-minimax" onclick="stopChat('minimax')">⏹ 停止</button>
+        <button class="send-btn" id="send-minimax" onclick="sendChat('minimax')">发送</button>
+      </div>
+    </div>
     <div class="page" id="page-collab">
       <div class="page-header"><h2>🤝 协作空间</h2><p>Claude 与 GLM-5.1 协作讨论 · 你随时可以插话参与</p></div>
       <div class="chat-box" id="chat-collab"><div class="empty"><div class="empty-icon">🤝</div><div class="empty-text">协作通信将在这里展示</div><div class="empty-hint">在 Claude 或 GLM 窗口触发委派<br>或直接输入话题发起协作讨论<br>讨论过程中你可以随时发言提醒和反馈</div></div></div>
@@ -145,6 +185,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
         <input id="input-workflow" placeholder="描述项目需求，或在工作流运行中随时发言反馈..." autocomplete="off" onkeydown="if(event.key==='Enter')wfSendOrStart()">
         <button class="stop-btn" id="stop-workflow" onclick="stopWorkflow()">⏹ 停止</button>
         <button class="send-btn" id="send-workflow" onclick="wfSendOrStart()">启动工作流</button>
+      </div>
+    </div>
+    <div class="page" id="page-orchestrate">
+      <div class="page-header"><h2>🧠 智能编排</h2><p>编排引擎自动分析任务 · 智能选择 Agent · 动态工作流 · 自主协商</p></div>
+      <div class="chat-box" id="chat-orchestrate"><div class="empty"><div class="empty-icon">🧠</div><div class="empty-text">输入任意任务，AI 自动编排执行</div><div class="empty-hint">编排引擎会自动：<br>1. 分析任务类型和复杂度<br>2. 匹配最合适的 Agent<br>3. 自动选择执行策略（单Agent/多Agent/讨论/工作流）<br>4. 执行并汇总结果<br><br>试试："帮我做一个贪吃蛇游戏" 或 "讨论AI对就业的影响"</div></div></div>
+      <div class="input-row">
+        <input id="input-orchestrate" placeholder="输入任意任务，按 Enter 发送..." autocomplete="off" onkeydown="if(event.key==='Enter')sendOrchestrate()">
+        <button class="stop-btn" id="stop-orchestrate" onclick="stopOrchestrate()">⏹ 停止</button>
+        <button class="send-btn" id="send-orchestrate" onclick="sendOrchestrate()">🧠 编排</button>
       </div>
     </div>
   </div>
@@ -164,17 +213,63 @@ let currentControllers={};
 function userHtml(t){return `<div class="msg msg-user"><div class="msg-body"><div class="msg-name msg-name-r">You <span class="msg-time">${ts()}</span></div><div class="bubble b-u">${esc(t)}</div></div><div class="avatar av-u">U</div></div>`}
 function claudeHtml(t){return `<div class="msg msg-agent"><div class="avatar av-c">C</div><div class="msg-body"><div class="msg-name">Claude <span class="msg-time">${ts()}</span></div><div class="bubble b-c">${md(t)}</div></div></div>`}
 function glmHtml(t){return `<div class="msg msg-agent"><div class="avatar av-g">G</div><div class="msg-body"><div class="msg-name">GLM-5.1 <span class="msg-time">${ts()}</span></div><div class="bubble b-g">${md(t)}</div></div></div>`}
-function agentHtml(agent,t){return agent==='glm'?glmHtml(t):claudeHtml(t)}
+function deepseekHtml(t){return `<div class="msg msg-agent"><div class="avatar av-d">D</div><div class="msg-body"><div class="msg-name">DeepSeek <span class="msg-time">${ts()}</span></div><div class="bubble b-d">${md(t)}</div></div></div>`}
+function minimaxHtml(t){return `<div class="msg msg-agent"><div class="avatar av-m">M</div><div class="msg-body"><div class="msg-name">MiniMax <span class="msg-time">${ts()}</span></div><div class="bubble b-m">${md(t)}</div></div></div>`}
+function agentHtml(agent,t){
+  if(agent==='glm')return glmHtml(t);
+  if(agent==='deepseek')return deepseekHtml(t);
+  if(agent==='minimax')return minimaxHtml(t);
+  return claudeHtml(t);
+}
 function sysHtml(t){return `<div class="msg msg-system"><div class="bubble b-s">${esc(t)}</div></div>`}
 function errHtml(t){return `<div class="msg msg-system"><div class="bubble b-e"><b>⚠ Error</b><br>${esc(t)}</div></div>`}
 function thinkingHtml(agent){
-  const agentName=agent==='glm'?'GLM-5.1':agent==='claude'?'Claude':'Agent';
+  const agentNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+  const agentName=agentNames[agent]||'Agent';
   return `<div class="msg msg-system" id="thinking-msg"><div class="thinking">${agentName} 思考中 <span class="dots"><span></span><span></span><span></span></span></div></div>`;
 }
 function arrowHtml(d){return `<div class="flow-arrow"><span class="line"></span><span>${d}</span><span class="line"></span></div>`}
 function removeThinking(){const el=document.getElementById('thinking-msg');if(el)el.remove()}
 function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3000)}
 function switchPage(page){document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));document.getElementById('page-'+page).classList.add('active');document.querySelector(`.nav-btn[data-page="${page}"]`).classList.add('active')}
+
+async function toggleAgent(agent,enabled){
+  try{
+    const resp=await fetch('/api/agents/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agent_id:agent,enabled:enabled})});
+    const data=await resp.json();
+    if(data.success){
+      const navBtn=document.getElementById('nav-'+agent);
+      if(navBtn){
+        if(enabled){navBtn.classList.remove('disabled-agent')}else{navBtn.classList.add('disabled-agent')}
+      }
+      if(!enabled){
+        const activeBtn=document.querySelector('.nav-btn.active');
+        if(activeBtn&&activeBtn.dataset.page===agent){
+          const available=['glm','deepseek','minimax','claude'].filter(a=>document.getElementById('toggle-'+a)?.checked);
+          if(available.length>0)switchPage(available[0]);
+        }
+      }
+    }
+  }catch(e){console.error('Toggle failed:',e)}
+}
+
+async function loadAgentStatus(){
+  try{
+    const resp=await fetch('/api/agents/status');
+    const data=await resp.json();
+    if(data.agents){
+      for(const[agent,on]of Object.entries(data.agents)){
+        const toggle=document.getElementById('toggle-'+agent);
+        const navBtn=document.getElementById('nav-'+agent);
+        if(toggle)toggle.checked=on;
+        if(navBtn){if(on){navBtn.classList.remove('disabled-agent')}else{navBtn.classList.add('disabled-agent')}}
+      }
+      const firstEnabled=['claude','glm','deepseek','minimax'].find(a=>data.agents[a]!==false);
+      if(firstEnabled&&document.querySelector('.nav-btn.active')?.dataset.page==='claude'&&!data.agents.claude){switchPage(firstEnabled)}
+    }
+  }catch(e){console.error('Load status failed:',e)}
+}
+loadAgentStatus();
 function setSending(page,sending){
   const input=document.getElementById('input-'+page);const sendBtn=document.getElementById('send-'+page);const stopBtn=document.getElementById('stop-'+page);
   input.disabled=sending;sendBtn.disabled=sending;
@@ -192,9 +287,16 @@ function stopChat(page){
 }
 
 function appendStreamMsg(box,agent){
-  const agentClass=agent==='glm'?'b-g':'b-c';
-  const avClass=agent==='glm'?'av-g':'av-c';
-  const agentName=agent==='glm'?'GLM-5.1':'Claude';
+  const agentStyles={
+    claude:{bubble:'b-c',avatar:'av-c',name:'Claude'},
+    glm:{bubble:'b-g',avatar:'av-g',name:'GLM-5.1'},
+    deepseek:{bubble:'b-d',avatar:'av-d',name:'DeepSeek'},
+    minimax:{bubble:'b-m',avatar:'av-m',name:'MiniMax'},
+  };
+  const style=agentStyles[agent]||agentStyles.claude;
+  const agentClass=style.bubble;
+  const avClass=style.avatar;
+  const agentName=style.name;
   const id='streaming-msg-'+agent;
 
   // 移除旧的流式消息 ID（如果存在），确保每次都创建新消息
@@ -241,7 +343,9 @@ async function sendChat(agent){
     }else{
       const data=await resp.json();removeThinking();
       if(data.intent==='delegate'){
-        const fromName=data.from==='claude'?'Claude':'GLM-5.1';const targetName=data.target==='glm'?'GLM-5.1':'Claude';
+        const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+        const fromName=agentDisplayNames[data.from]||data.from;
+        const targetName=agentDisplayNames[data.target]||data.target;
         box.insertAdjacentHTML('beforeend',sysHtml(`📨 正在委派任务给 ${targetName}...`));scroll(box);
         clearEmpty('collab');const collabBox=document.getElementById('chat-collab');
         collabBox.insertAdjacentHTML('beforeend',sysHtml(`📋 ${fromName} 发起委派`));
@@ -270,7 +374,8 @@ async function sendChat(agent){
 
 async function runDelegate(from,target,task,original,sourcePage){
   const collabBox=document.getElementById('chat-collab');
-  const fromName=from==='claude'?'Claude':'GLM-5.1';const targetName=target==='glm'?'GLM-5.1':'Claude';
+  const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+  const fromName=agentDisplayNames[from]||from;const targetName=agentDisplayNames[target]||target;
   const reqId=genReqId();
   try{
     const resp=await fetch('/api/delegate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from,target,task,original,session_id:sessionId,req_id})});
@@ -282,7 +387,7 @@ async function runDelegate(from,target,task,original,sourcePage){
         if(!line.trim())continue;
         try{
           const d=JSON.parse(line);
-          if(d.status==='running'){const name=d.agent==='glm'?'GLM-5.1':'Claude';collabBox.insertAdjacentHTML('beforeend',thinkingHtml(d.agent));scroll(collabBox)}
+          if(d.status==='running'){const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};const name=agentDisplayNames[d.agent]||'Agent';collabBox.insertAdjacentHTML('beforeend',thinkingHtml(d.agent));scroll(collabBox)}
           else if(d.status==='done'){
             removeThinking();collabBox.insertAdjacentHTML('beforeend',agentHtml(d.agent,d.data));
             if(d.step==='analyze')collabBox.insertAdjacentHTML('beforeend',arrowHtml(`${fromName} ➡️ ${targetName}`));
@@ -337,7 +442,8 @@ async function runCollab(topic,maxRounds=3){
         try{
           const d=JSON.parse(line);
           if(d.status==='running'){
-            const name=d.agent==='glm'?'GLM-5.1':'Claude';
+            const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek'};
+            const name=agentDisplayNames[d.agent]||'Agent';
             const roundLabel=d.round?`Round ${d.round}`:'';
             box.insertAdjacentHTML('beforeend',thinkingHtml(d.agent));
             scroll(box);
@@ -347,7 +453,8 @@ async function runCollab(topic,maxRounds=3){
             removeThinking();
             let streamDiv=document.getElementById(`streaming-collab-${d.agent}`);
             if(!streamDiv){
-              const html=`<div class="msg ${d.agent}" id="streaming-collab-${d.agent}"><strong>${d.agent==='claude'?'Claude':'GLM-5.1'}:</strong> <span class="content"></span></div>`;
+              const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek'};const aName=agentDisplayNames[d.agent]||'Agent';
+              const html=`<div class="msg ${d.agent}" id="streaming-collab-${d.agent}"><strong>${aName}:</strong> <span class="content"></span></div>`;
               box.insertAdjacentHTML('beforeend',html);
               streamDiv=document.getElementById(`streaming-collab-${d.agent}`);
             }
@@ -452,10 +559,12 @@ function stopWorkflow(){
 
 // 内容卡片渲染
 function wfContentCard(d){
-  const isClaude=d.speaker==='claude';
-  const avClass=isClaude?'av-c':'av-g';
-  const bubbleClass=isClaude?'b-c':'b-g';
-  const agentName=isClaude?'Claude':'GLM-5.1';
+  const agentStyles={claude:{avatar:'av-c',bubble:'b-c'},glm:{avatar:'av-g',bubble:'b-g'},deepseek:{avatar:'av-d',bubble:'b-d'},minimax:{avatar:'av-m',bubble:'b-m'}};
+  const agentNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+  const style=agentStyles[d.speaker]||agentStyles.claude;
+  const avClass=style.avatar;
+  const bubbleClass=style.bubble;
+  const agentName=agentNames[d.speaker]||'Agent';
   const initial=agentName[0];
   const fileTag=d.file?`<div style="font-size:11px;color:var(--g400);margin-top:6px">📄 ${d.file}</div>`:'';
   const preview=d.content&&d.content.length>2000?d.content.substring(0,2000)+'\n\n---\n*(内容已截断，完整内容已保存到文件)*':(d.content||'');
@@ -606,6 +715,125 @@ async function startWorkflow(){
     wfPulseRemove();
     setWorkflowRunning(false);
     workflowController=null;
+  }
+}
+
+let orchestrateController=null;
+let orchestrateRunning=false;
+
+function stopOrchestrate(){
+  if(orchestrateController){orchestrateController.abort();orchestrateController=null}
+  orchestrateRunning=false;
+  document.getElementById('stop-orchestrate').style.display='none';
+  document.getElementById('send-orchestrate').style.display='';
+}
+
+async function sendOrchestrate(){
+  const input=document.getElementById('input-orchestrate');
+  const box=document.getElementById('chat-orchestrate');
+  const msg=input.value.trim();
+  if(!msg||orchestrateRunning)return;
+
+  input.value='';
+  const emptyEl=box.querySelector('.empty');
+  if(emptyEl)emptyEl.remove();
+
+  box.insertAdjacentHTML('beforeend',userHtml(msg));
+  box.insertAdjacentHTML('beforeend',`<div class="msg msg-system" id="orch-thinking"><div class="thinking">🧠 编排引擎分析中 <span class="dots"><span></span><span></span><span></span></span></div></div>`);
+  scroll(box);
+
+  orchestrateRunning=true;
+  document.getElementById('stop-orchestrate').style.display='';
+  document.getElementById('send-orchestrate').style.display='none';
+  orchestrateController=new AbortController();
+
+  try{
+    const resp=await fetch('/api/orchestrate',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({message:msg,req_id:'orch-'+Date.now()}),
+      signal:orchestrateController.signal,
+    });
+
+    const reader=resp.body.getReader();
+    const decoder=new TextDecoder();
+    let buffer='';
+    let currentAgentMsg=null;
+
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      buffer+=decoder.decode(value,{stream:true});
+      const lines=buffer.split('\n');
+      buffer=lines.pop()||'';
+
+      for(const line of lines){
+        if(!line.trim())continue;
+        try{
+          const d=JSON.parse(line);
+          const thinkEl=document.getElementById('orch-thinking');
+          if(thinkEl)thinkEl.remove();
+
+          if(d.phase==='analyzing'){
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">🔍 ${d.message}</div></div>`);
+            scroll(box);
+          }else if(d.phase==='plan'){
+            const plan=d.plan;
+            const strategyMap={direct:'单Agent直发',sequential:'串行执行',parallel:'并行执行',discuss:'多Agent讨论',workflow:'阶段化工作流'};
+            const typeMap={chat:'对话',delegate:'委派',decompose:'任务分解',collab:'协作讨论',workflow:'工作流'};
+            const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+            const agents=(plan.suggested_agents||[]).map(a=>agentDisplayNames[a]||a).join(', ');
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">📋 任务分析：${typeMap[plan.task_type]||plan.task_type} | 策略：${strategyMap[plan.execution_strategy]||plan.execution_strategy} | 推荐Agent：${agents} | 置信度：${(plan.confidence*100).toFixed(0)}%${plan.reasoning?'<br>💡 '+plan.reasoning:''}</div></div>`);
+            scroll(box);
+          }else if(d.phase==='routing'){
+            const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek'};
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">🎯 ${d.message}</div></div>`);
+            scroll(box);
+          }else if(d.phase==='sub_task_start'){
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">⚙️ 子任务: ${d.sub_task} → ${d.agent}</div></div>`);
+            scroll(box);
+          }else if(d.phase==='discuss_round'){
+            const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+            const name=agentDisplayNames[d.agent]||d.agent;
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">💬 Round ${d.round} - ${name} 发言中...</div></div>`);
+            currentAgentMsg=null;
+            scroll(box);
+          }else if(d.phase==='workflow_phase'){
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">${d.message} → ${d.agent}</div></div>`);
+            scroll(box);
+          }else if(d.phase==='completed'){
+            const agentDisplayNames={claude:'Claude',glm:'GLM-5.1',deepseek:'DeepSeek',minimax:'MiniMax'};
+            if(d.results&&d.results.length>0){
+              for(const r of d.results){
+                if(r.success&&r.content){
+                  const name=r.agent_name||agentDisplayNames[r.agent]||r.agent;
+                  box.insertAdjacentHTML('beforeend',agentHtml(r.agent,r.content));
+                  scroll(box);
+                }
+              }
+            }
+            if(d.summary){
+              box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg">✅ 编排完成 | ${d.summary}</div></div>`);
+              scroll(box);
+            }
+          }else if(d.phase==='error'){
+            box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg" style="color:var(--red)">❌ 错误: ${d.message}</div></div>`);
+            scroll(box);
+          }
+        }catch(e){}
+      }
+    }
+  }catch(e){
+    if(e.name!=='AbortError'){
+      const thinkEl=document.getElementById('orch-thinking');
+      if(thinkEl)thinkEl.remove();
+      box.insertAdjacentHTML('beforeend',`<div class="msg msg-system"><div class="system-msg" style="color:var(--red)">❌ 请求失败: ${e.message}</div></div>`);
+      scroll(box);
+    }
+  }finally{
+    orchestrateRunning=false;
+    document.getElementById('stop-orchestrate').style.display='none';
+    document.getElementById('send-orchestrate').style.display='';
   }
 }
 </script>

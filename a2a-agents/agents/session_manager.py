@@ -1,12 +1,17 @@
+import logging
 import threading
 import time
 import atexit
 
+from config import config
+
+logger = logging.getLogger("session-manager")
+
 
 MAX_HISTORY = 20
-MAX_SESSIONS = 500
-SESSION_TIMEOUT = 3600
-CLEANUP_INTERVAL = 300  # 5 分钟清理一次
+MAX_SESSIONS = config.MAX_SESSIONS
+SESSION_TIMEOUT = config.SESSION_TIMEOUT
+CLEANUP_INTERVAL = config.SESSION_CLEANUP_INTERVAL
 
 
 class SessionManager:
@@ -46,7 +51,7 @@ class SessionManager:
                 self._cleanup()
             except Exception as e:
                 # 避免清理线程崩溃
-                print(f"Session cleanup error: {e}")
+                logger.error(f"Session cleanup error: {e}")
 
     def _cleanup(self):
         """清理过期和超量的 session（线程安全）"""

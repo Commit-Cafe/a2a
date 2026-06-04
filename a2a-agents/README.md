@@ -2,11 +2,12 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-0.2.3-blue)
+![Version](https://img.shields.io/badge/version-0.3.0-blue)
 ![Python](https://img.shields.io/badge/python-3.12-green)
 ![License](https://img.shields.io/badge/license-MIT-orange)
+![Agents](https://img.shields.io/badge/agents-3-purple)
 
-**基于 A2A 协议的多 Agent 协作系统**
+**基于 A2A 协议的多 Agent 智能编排协作系统**
 
 </div>
 
@@ -14,58 +15,77 @@
 
 ## 📖 项目简介
 
-A2A Multi-Agent System 是一个基于 [A2A 协议](https://a2a-protocol.org) 构建的多 Agent 协作系统，实现了 Claude Opus 4.6 和 GLM-5.1 两个 AI Agent 的智能协作。
+A2A Multi-Agent System 是一个基于 [A2A 协议](https://a2a-protocol.org) 构建的多 Agent 智能编排协作系统，实现了 **Claude Opus 4.6**、**GLM-5.1** 和 **DeepSeek** 三个 AI Agent 的智能协作，支持全自动任务编排。
 
 **核心特性：**
 - ✅ 标准化的 Agent 间通信（A2A 协议）
-- ✅ 双 Agent 独立对话窗口
+- ✅ 三 Agent 独立对话窗口（Claude / GLM / DeepSeek）
+- ✅ 全自动智能编排引擎（任务分析 → Agent 选择 → 执行 → 结果汇总）
 - ✅ 协作空间支持多轮讨论
 - ✅ 流式输出，实时响应
 - ✅ 智能任务委派
+- ✅ 14 个 Matt Pocock 专业编程 Skills
+- ✅ 12 个工具函数（文件操作、代码执行、搜索等）
+- ✅ 5 阶段编程协作工作流
+- ✅ 安全沙箱 + 路径白名单 + 命令注入防护
 - ✅ 简洁的 Web 界面
 
 ---
 
 ## ✨ 功能特性
 
-### 🤖 双 Agent 系统
+### 🤖 三 Agent 系统
 
 | Agent | 模型 | 特长 | 端口 |
 |-------|------|------|------|
-| **Claude Agent** | claude-opus-4-6 | 高级分析、推理、总结 | 10000 |
+| **Claude Agent** | claude-opus-4-6 | 高级分析、推理、总结、架构设计 | 10000 |
 | **GLM Agent** | glm-5.1 | 中文理解、内容生成、知识问答 | 10001 |
+| **DeepSeek Agent** | deepseek-chat | 代码编写、逻辑推理、数学分析 | 10002 |
 
-### 🎯 三大功能模块
+### 🎯 四大功能模块
 
-#### 1. Claude 对话窗口
-- 与 Claude 直接对话
+#### 1. Agent 对话窗口
+- 与 Claude / GLM / DeepSeek 直接对话
 - 支持流式输出
-- 可以说"让 GLM 去..."触发任务委派
+- 可以说"让 XX 去..."触发任务委派
 
-#### 2. GLM-5.1 对话窗口
-- 与 GLM 直接对话
-- 支持流式输出
-- 可以说"让 Claude 去..."触发任务委派
+#### 2. 智能编排
+- 输入自然语言任务，系统自动分析并分配最合适的 Agent
+- 支持四种编排模式：直接路由、任务分解、Agent 协商、动态工作流
+- 实时显示编排进度
 
 #### 3. 协作空间
-- 双 Agent 多轮讨论
+- 多 Agent 多轮讨论
 - 智能轮次识别（最多 20 轮）
 - 适合辩论、头脑风暴等场景
 - 最后一轮自动总结
 
-### 🛠️ 工具集成
+#### 4. 编程协作
+- 5 阶段完整流程：需求分析 → 技术选型 → 任务分解 → 代码实现 → 测试验证
+- 支持 TDD 模式
+- 自动代码审查
 
+### 🛠️ 工具集成（12 个）
+
+- **文件操作** - 读取/写入文件（路径白名单验证）
+- **目录浏览** - 列出目录内容
+- **命令执行** - 白名单命令执行（git/npm/python/pip 等）
+- **代码分析** - Python 代码静态分析
 - **天气查询** - 查询指定城市天气
 - **GitHub 热点** - 获取 GitHub Trending 项目
 - **网页搜索** - DuckDuckGo 搜索
+- **网页抓取** - URL 内容获取（SSRF 防护）
 - **代码执行** - 安全沙箱执行 Python 代码（5秒超时）
+- **任务管理** - Todo 列表读写
 
 ### 🛡️ 安全特性
 
-- 代码执行沙箱（禁止文件/网络/系统操作）
-- 5秒超时限制
-- 输出行数限制（100行）
-- AST 语法检查
+- **代码执行沙箱** - 禁止文件/网络/系统操作，5秒超时，100行输出限制
+- **路径遍历防护** - `os.path.realpath()` + `os.path.commonpath()` 白名单验证
+- **命令注入防护** - `shlex.split()` + `create_subprocess_exec()` 参数化执行
+- **SSRF 防护** - 内网 IP / 元数据端点 / 私有域名黑名单
+- **命令白名单** - 仅允许 git/npm/python/pip 等安全命令
+- **文件大小限制** - 读 500KB，写 1MB
 
 ---
 
@@ -185,31 +205,45 @@ Agent 会调用代码执行工具，在安全沙箱中运行。
 ## 📁 项目结构
 
 ```
-D:\trae_Dproject3\a2a-agents\
+a2a-agents/
 ├── agents/                          # Agent 实现
 │   ├── claude_agent/
 │   │   ├── __main__.py              # Claude Agent 服务端
-│   │   └── agent_executor.py       # Claude API 调用
+│   │   └── agent_executor.py        # Claude API 调用
 │   ├── glm_agent/
 │   │   ├── __main__.py              # GLM Agent 服务端
-│   │   └── agent_executor.py       # GLM API 调用
-│   ├── tools.py                     # 工具函数（天气、GitHub、搜索、代码执行）
+│   │   └── agent_executor.py        # GLM API 调用
+│   ├── deepseek_agent/
+│   │   ├── __main__.py              # DeepSeek Agent 服务端
+│   │   └── agent_executor.py        # DeepSeek API 调用
+│   ├── orchestrator/                # 编排引擎
+│   │   ├── engine.py                # 编排引擎主入口
+│   │   ├── agent_registry.py        # Agent 注册表（动态发现）
+│   │   ├── task_analyzer.py         # LLM 任务分析器
+│   │   ├── workflow_engine.py       # 工作流引擎（5种执行策略）
+│   │   ├── negotiation_bus.py       # Agent 间协商总线
+│   │   ├── skill_matcher.py         # 技能匹配器
+│   │   ├── models.py                # 数据模型
+│   │   └── prompts.py               # LLM Prompt 模板
+│   ├── tools.py                     # 工具函数（12 个）
+│   ├── skill_loader.py              # Matt Pocock Skills 加载器
+│   ├── programming_workflow.py      # 编程协作工作流
+│   ├── session_manager.py           # 会话管理器
+│   ├── error_handling.py            # Result 类型错误处理
 │   └── proto_compat.py              # Protobuf 兼容性补丁
 ├── utils/                           # 工具模块
-│   ├── agent_caller.py              # Agent 调用器（错误处理+重试）
+│   ├── agent_caller.py              # Agent 调用器（A2A 协议 + 重试）
 │   ├── history_manager.py           # 历史记录管理器
 │   └── scenarios.py                 # 场景管理器
-├── templates/                       # 前端模板
-│   └── index.html                   # Web UI（三窗口架构）
+├── hosts/
+│   └── host_client.py               # A2A Host 客户端
+├── templates/
+│   └── index.html                   # Web UI（多窗口架构）
 ├── docs/                            # 文档目录
-│   ├── A2A_调研与测试报告.md
-│   ├── A2A自动编排技术方案.md
-│   ├── claude-code-review-final.md  # 完整 Code Review 报告
-│   ├── 任务完成报告.md
-│   └── 功能完善说明.md
-├── history/                         # 历史记录存储（自动创建）
 ├── app.py                           # Flask 主应用
-├── .env                             # 环境配置
+├── config.py                        # 统一配置管理
+├── chat.py                          # CLI 交互模式
+├── run.py                           # 启动器
 ├── .env.example                     # 环境配置示例
 ├── requirements.txt                 # Python 依赖
 └── README.md                        # 本文件
@@ -219,11 +253,12 @@ D:\trae_Dproject3\a2a-agents\
 
 ## 📖 文档
 
-- [完整 Code Review 报告](./docs/claude-code-review-final.md) - 代码质量审查和修复记录
-- [A2A 自动编排技术方案](./docs/A2A自动编排技术方案.md) - 未来自动编排的技术设计
-- [A2A 调研与测试报告](./docs/A2A_调研与测试报告.md) - 协议调研和测试结果
-- [功能完善说明](./docs/功能完善说明.md) - v2.0 增强版功能详解
+- [A2A 自动编排升级设计文档](./docs/A2A自动编排升级设计文档.md) - 全自动编排引擎设计
+- [项目进度报告](./PROGRESS_REPORT.md) - v0.2.5 完成报告
+- [安全修复报告](./SECURITY_FIXES_REPORT.md) - 安全加固详情
 - [A2A 官方文档](https://a2a-protocol.org) - A2A 协议规范
+- [知识图谱](../graphify-out/graph.html) - 项目代码知识图谱（浏览器打开）
+- [图谱分析报告](../graphify-out/GRAPH_REPORT.md) - 图谱审计报告
 
 ---
 
@@ -262,6 +297,35 @@ curl http://127.0.0.1:7860/health
 ---
 
 ## 🔄 更新日志
+
+### v0.3.0 (2026-05-28)
+
+**新增 Agent：**
+- ✅ 新增 DeepSeek Agent（代码编写、逻辑推理、数学分析）
+- ✅ 三 Agent 系统完整运行
+
+**编排引擎：**
+- ✅ 全自动编排引擎 `agents/orchestrator/`
+- ✅ `AgentRegistry` - Agent 动态注册与发现（AgentCard 能力查询）
+- ✅ `TaskAnalyzer` - LLM 智能任务分析（替代正则匹配）
+- ✅ `WorkflowEngine` - 5 种执行策略（direct/sequential/parallel/discuss/workflow）
+- ✅ `NegotiationBus` - Agent 间自主协商通信
+- ✅ `SkillMatcher` - 技能匹配与 Agent 选择
+
+**编程协作：**
+- ✅ 5 阶段编程工作流（需求分析 → 技术选型 → 任务分解 → 代码实现 → 测试验证）
+- ✅ 14 个 Matt Pocock 专业编程 Skills 集成
+- ✅ 12 个工具函数（文件操作、命令执行、搜索、代码分析等）
+
+**安全加固：**
+- ✅ P0: 路径遍历漏洞修复（`os.path.realpath` + 白名单）
+- ✅ P0: 命令注入风险修复（`shlex.split` + 参数化执行）
+- ✅ SSRF 防护增强（内网 IP / 元数据端点黑名单）
+- ✅ 代码质量评分 7.5 → 9.0，安全评分 6.0 → 9.5
+
+**知识图谱：**
+- ✅ 使用 Graphify 生成项目知识图谱（610 nodes, 1269 edges, 52 communities）
+- ✅ 交互式 HTML 可视化 + JSON 图数据 + 审计报告
 
 ### v0.2.3 (2026-04-27)
 
